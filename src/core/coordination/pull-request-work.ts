@@ -48,12 +48,16 @@ export class PullRequestWork {
     );
   }
 
-  /** whether this is a first registration of this item, which a restart or a repeated registration is not. */
+  /** only the first registration can establish an upper bound on the branch's creation time. */
   fresh(claim: TaskClaim, input: ClaimInput): boolean {
     const key = taskReference(input.reference, claim.owner.project);
+    const record = this.record();
 
-    // a claim dropped with its dead process leaves the saved opener under another claim id
-    return !this.record()?.taskWork?.items[key]?.opened && !this.blocked(key);
+    return (
+      !record?.taskWork?.items[key]?.opened &&
+      !record?.previouslyOpenedPullRequests?.includes(key) &&
+      !this.blocked(key)
+    );
   }
 
   /** records the registration this process just made. */
@@ -240,12 +244,25 @@ export class PullRequestWork {
       opened: opened ?? existing?.opened,
     };
 
+    // a new claim can displace expired work or clear a release without making the pr new again
+    const priorOpeners = new Set(record.previouslyOpenedPullRequests);
+
+    if (record.taskWork && record.taskWork !== work)
+      for (const [reference, item] of Object.entries(record.taskWork.items))
+        if (item.opened) priorOpeners.add(reference);
+
     record.taskWork = work;
 
-    if (record.releasedPullRequests?.includes(key))
+    if (record.releasedPullRequests?.includes(key)) {
+      priorOpeners.add(key);
+
       record.releasedPullRequests = record.releasedPullRequests.filter(
         (reference) => reference !== key,
       );
+    }
+
+    if (priorOpeners.size)
+      record.previouslyOpenedPullRequests = [...priorOpeners];
 
     await this.save();
   }

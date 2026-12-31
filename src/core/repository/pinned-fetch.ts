@@ -12,12 +12,7 @@ import type { BaseTracking } from './head-retention.js';
 /** the remote's own settings that decide where and what a fetch reads, not how it reaches the endpoint. */
 const endpointSettings = new Set(['url', 'pushurl', 'fetch', 'push', 'mirror']);
 
-/**
- * fetch a base with no upstream from the saved endpoint through a one-use remote. its URL is the resolved one, and an
- * identity rule keeps a shorter `insteadOf` rule from rewriting it again, so the fetch doesn't follow the live remote's
- * name or edits. only a rule whose prefix is the whole URL can still redirect it, and a change between the check and
- * the fetch's own resolution can too.
- */
+/** Git rewrites the one-use URL once, so even a rule matching the whole resolved URL cannot redirect this fetch. */
 export async function fetchPinnedBase(
   git: Git,
   from: BaseTracking,
@@ -56,8 +51,8 @@ export async function fetchPinnedBase(
   const taken = Number(env.GIT_CONFIG_COUNT ?? 0);
 
   const pairs = [
-    [`remote.${pin}.url`, from.url],
-    [`url.${from.url}.insteadOf`, from.url],
+    [`remote.${pin}.url`, pin],
+    [`url.${from.url}.insteadOf`, pin],
     ...own,
   ];
 

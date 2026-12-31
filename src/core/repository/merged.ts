@@ -68,12 +68,17 @@ import {
 import { trackingStamp } from './tracking-stamp.js';
 import type { BaseTracking, HeadBinding, HeadCheck } from './head-retention.js';
 import { failing, list, removeLeftovers } from './merged-leftovers.js';
-import { publishRegisteredUpstream } from './merged-upstream.js';
+import {
+  publishRegisteredUpstream,
+  rememberUpstream,
+} from './merged-upstream.js';
 import { pruneMerged, reconcilePruning } from './merged-pruning.js';
 import type { PlanRemoval } from './merged-plans.js';
 import { arrived, atSwitch, resumable, resumeCheck } from './merged-switch.js';
 import type { Conversation } from '../state.js';
 import { fetchPinnedBase } from './pinned-fetch.js';
+import { readRegisteredHead } from './registered-head.js';
+import type { RegisteredHead } from './registered-head.js';
 import { gitHubRepository } from './pull-requests.js';
 import type { PullRequest } from './pull-requests.js';
 
@@ -82,10 +87,7 @@ export interface MergeCleanup {
   /** when this conversation first registered the checked-out pull request, in milliseconds. */
   openedAt?: number;
   /** the exact binding kept from the first attempt to set up tracking. */
-  upstreamWritten?: BaseTracking & {
-    /** the first `remote.<name>.url` after the last empty reset, before rewriting. a change to it is a changed remote even when it resolves to the same destination. */
-    configured: string;
-    reflog: string;
+  upstreamWritten?: RegisteredHead & {
     state: 'declined' | 'writing' | 'published';
   };
   /**
@@ -377,9 +379,28 @@ export async function cleanUpMerge(
         progress,
       );
 
-    if (progress.upstreamChanged && !progress.deleted) {
+    let keepReason = progress.upstreamChanged
+      ? 'its upstream changed'
+      : undefined;
+
+    if (!resumable(progress) && !progress.deleted && !progress.tracked) {
+      const { branch, commit } = pullRequest;
+
+      const binding = await readRegisteredHead(
+        git,
+        branch,
+        commit,
+        pullRequest,
+        progress.openedAt === undefined ? 'fresh' : 'registered',
+      ).catch(stopped);
+
+      if (binding === false) keepReason = 'its branch or remote changed';
+      else if (binding) rememberUpstream(progress, branch, binding);
+    }
+
+    if (keepReason && !progress.deleted) {
       if (await branchExists(git, pullRequest.branch).catch(stopped))
-        return keepBranch(pullRequest, 'its upstream changed');
+        return keepBranch(pullRequest, keepReason);
 
       progress.deleted = [];
     }

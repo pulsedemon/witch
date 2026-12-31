@@ -31,6 +31,9 @@ import {
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
 import { branchTarget, headGit } from './branch-refs.js';
+import type { PullRequest } from './pull-requests.js';
+import { readRegisteredHead } from './registered-head.js';
+import type { RegisteredHead } from './registered-head.js';
 import { holdRef, transactRefs } from './ref-transaction.js';
 import { streamCommand } from './command.js';
 import { gitEnv } from './repository.js';
@@ -740,14 +743,16 @@ export async function deleteDirectBranch(
     base,
     approve,
     config,
+    request,
   }: {
+    request?: PullRequest;
     upstream?: string;
     tip?: string;
     base?: { head: string; branch: string; detached?: boolean };
     approve?: () => Promise<string | undefined>;
     config?: string;
   } = {},
-  prepared?: () => void,
+  prepared?: (registered: RegisteredHead | undefined) => void,
 ): Promise<string | undefined> {
   const ref = `refs/heads/${branch}`;
   const read = base ? git : headGit(git, branch);
@@ -801,7 +806,7 @@ export async function deleteDirectBranch(
       commands.push('option no-deref', `verify ${target} ${oid}`);
   }
 
-  const problem = async () => {
+  const check = async () => {
     if (base) {
       const target = await unlessExit1<string | undefined>(
         git('symbolic-ref', '--quiet', '--no-recurse', 'HEAD'),
@@ -846,6 +851,16 @@ export async function deleteDirectBranch(
     const rejected = await approve?.();
 
     if (rejected) return rejected;
+
+    const registered = await readRegisteredHead(
+      git,
+      branch,
+      commit,
+      request,
+      'prepared',
+    );
+
+    if (registered === false) return 'its branch or remote changed';
 
     if (
       upstream &&
@@ -908,7 +923,7 @@ export async function deleteDirectBranch(
     // last, so a worktree that takes the branch during the reflog reads still keeps it
     await checkWorktrees();
 
-    return undefined;
+    return registered;
   };
 
   let kept: string | undefined;
@@ -918,12 +933,16 @@ export async function deleteDirectBranch(
       git,
       commands,
       async () => {
-        kept = await problem();
+        const result = await check();
 
-        if (kept) return false;
+        if (typeof result === 'string') {
+          kept = result;
+
+          return false;
+        }
 
         git.signal?.throwIfAborted();
-        prepared?.();
+        prepared?.(result);
 
         return true;
       },

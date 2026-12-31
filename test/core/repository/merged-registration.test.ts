@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, readFile, rm } from 'node:fs/promises';
+import { chmod, readFile, rm, symlink } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test, vi } from 'vitest';
 import { watchUpstream } from '../../../src/core/repository/branch-upstream.js';
@@ -11,18 +11,21 @@ import { RepositoryWatch } from '../../../src/core/repository/repository.js';
 import { callControl } from '../../../src/persistence/control.js';
 import { quote } from '../../../src/shell.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { unitCoordinationFixture } from '../../fixtures/coordination.js';
+import {
+  serveControlRequests,
+  unitCoordinationFixture,
+} from '../../fixtures/coordination.js';
 import { notices, when } from '../../fixtures/coordinator.js';
 import { git, identity } from '../../fixtures/git.js';
 import {
   answeringHead,
+  answeringOpenPulls,
   baseTrackingMerge,
   branches,
   freshMerged,
   idle,
   merge,
   pullRequest,
-  url,
   withGh,
   withGit,
   write,
@@ -39,6 +42,69 @@ const gitAt = (checkout: string, date: string, ...args: string[]) =>
     timeout: 10_000,
     env: { ...process.env, GIT_COMMITTER_DATE: date },
   });
+
+test.for(['expired', 'released'])(
+  'the opener of a pr with %s ownership survives intervening work and a restart',
+  async (kind, t) => {
+    serveControlRequests();
+    const f = await unitCoordinationFixture(t.onTestFinished);
+    const initial = await f.start();
+    const binding = await initial.binding();
+    const { conversation } = binding;
+    const reference = 'https://github.com/acme/app/pull/39';
+
+    const registration = {
+      kind: 'claim',
+      openedPr: true,
+      input: { reference, summary: 'open the pr' },
+    } as const;
+
+    const opened = await callControl(binding, registration);
+
+    if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
+
+    assert.ok(initial.coordination.work.registeredAt(conversation, reference));
+
+    if (kind === 'released') {
+      const result = await callControl(binding, {
+        kind: 'release',
+        claim: opened.claim.id,
+      });
+
+      assert.equal(result.kind, 'released');
+    }
+
+    await initial.coordinator.close();
+    const intervening = await f.start('A', { conversation });
+
+    const work = await intervening.claim(
+      kind === 'released' ? reference : 'task:other',
+    );
+
+    assert.equal(work.kind, 'claimed');
+    await intervening.coordinator.close();
+    const current = await f.start('A', { conversation });
+    const control = await current.binding();
+    const repeated = await callControl(control, registration);
+    assert.equal(repeated.kind, 'claimed');
+
+    assert.equal(
+      current.coordination.work.registeredAt(conversation, reference),
+      undefined,
+    );
+
+    const fresh = 'https://github.com/acme/app/pull/40';
+
+    const other = await callControl(control, {
+      ...registration,
+      input: { reference: fresh, summary: 'open another pr' },
+      withClaim: reference,
+    });
+
+    assert.equal(other.kind, 'claimed');
+    assert.ok(current.coordination.work.registeredAt(conversation, fresh));
+  },
+);
 
 test.for([
   {
@@ -131,8 +197,14 @@ test.for([
 
         assert.deepEqual(args.slice(0, 2), ['pr', 'view']);
 
+        for (const field of ['id', 'createdAt', 'headRepository'])
+          assert.ok(args.at(-1)?.split(',').includes(field));
+
         return {
           stdout: view({
+            id: 'PR_7',
+            createdAt: '2002-01-01T00:00:00Z',
+            headRepository: { id: 'R_1' },
             number: 7,
             url: pr,
             state,
@@ -217,6 +289,12 @@ esac`,
         state = 'MERGED';
         await watch.readPullRequest();
         assert.equal(watch.snapshot?.pullRequest?.state, 'MERGED');
+
+        assert.deepEqual(watch.snapshot?.pullRequest?.creation, {
+          repositoryId: 'R_1',
+          second: 1_009_843_200,
+        });
+
         gate.open();
         await running;
 
@@ -275,25 +353,39 @@ esac`,
 
 /** record registration in the next reflog second even if Git and the fixture run within one second. */
 const opened = (): MergeCleanup => ({ openedAt: Date.now() + 1000 });
-const request = (tip: string) => ({ ...pullRequest(tip), url });
 
-/** a merged feat/x checked out with no upstream settings, its remote head gone and a plan for it. */
-async function registered(untrackedBase = false) {
+const request = (tip: string, number = 7) => ({
+  ...pullRequest(tip),
+  number,
+  url: 'https://github.test/o/r/pull/' + number,
+  nodeId: 'PR_' + number,
+});
+
+/** a merged feat/x checked out with no upstream settings and a plan for it. */
+async function registered(mode?: 'untracked base' | 'retained head') {
+  const retained = mode === 'retained head';
   const state = await baseTrackingMerge();
   const { checkout, other, origin } = state;
   await git(checkout, 'branch', '--unset-upstream');
 
-  if (untrackedBase) await git(checkout, 'branch', '--unset-upstream', 'main');
+  if (mode === 'untracked base')
+    await git(checkout, 'branch', '--unset-upstream', 'main');
 
-  await merge(other, 'feat/x');
+  await merge(other, 'feat/x', retained);
   const plan = join(checkout, 'docs/superpowers/plans/x.md');
   await write(plan, 'git switch -c feat/x\n');
 
-  return { ...state, plan, gh: answeringHead(origin) };
+  const gh = retained
+    ? answeringOpenPulls(origin, { 'feat/x': 'echo 0' })
+    : answeringHead(origin);
+
+  return { ...state, plan, gh };
 }
 
+type Registered = Awaited<ReturnType<typeof registered>>;
+
 const attempt = (
-  { root, checkout, tip, gh }: Awaited<ReturnType<typeof registered>>,
+  { root, checkout, tip, gh }: Registered,
   progress: MergeCleanup,
   signal?: AbortSignal,
 ) =>
@@ -303,6 +395,377 @@ const attempt = (
 
 const settings = (checkout: string) =>
   git(checkout, 'config', '--get-regexp', '^branch\\.feat/x\\.');
+
+async function deferAfterWrite({ root, checkout, tip, gh }: Registered) {
+  const progress = opened();
+  const busy = async () => progress.upstreamWritten?.state === 'published';
+
+  const result = await withGh(root, gh, () =>
+    cleanUpMerge(checkout, request(tip), busy, { progress }),
+  );
+
+  assert.equal(result, 'retry');
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.merge'),
+    'refs/heads/feat/x',
+  );
+
+  assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
+}
+
+async function cleanSibling(
+  { root, checkout, other, origin }: Registered,
+  number: number,
+) {
+  const branch = `feat/prune-${number}`;
+  await git(checkout, 'switch', '-c', branch, 'main');
+  await git(checkout, 'commit', '--allow-empty', '-m', branch);
+  const tip = await git(checkout, 'rev-parse', 'HEAD');
+  await git(checkout, 'push', '-u', 'origin', branch);
+  await merge(other, branch);
+
+  const gh = answeringOpenPulls(origin, { 'feat/x': 'echo 0' }).replace(
+    'number=7',
+    `number=${number}`,
+  );
+
+  const result = await withGh(root, gh, () =>
+    cleanUpMerge(checkout, { ...request(tip, number), branch }, idle),
+  );
+
+  assert.ok(typeof result === 'object' && result.cleaned);
+  assert.ok(!(await branches(checkout)).includes(branch));
+
+  return result.text;
+}
+
+async function replaceAtTip({ checkout, tip }: Registered) {
+  await git(checkout, 'update-ref', '-d', 'refs/heads/feat/x', tip);
+
+  await gitAt(
+    checkout,
+    '2000-01-01T00:00:00Z',
+    'branch',
+    '--no-track',
+    'feat/x',
+    tip,
+  );
+}
+
+test('a same-tip replacement keeps the inherited upstream across fresh cleanup and gone sibling pruning', async () => {
+  const state = await registered();
+  const { checkout, tip, plan } = state;
+  await deferAfterWrite(state);
+  const before = await settings(checkout);
+  await git(checkout, 'switch', 'main');
+  await replaceAtTip(state);
+
+  assert.equal(
+    await git(
+      checkout,
+      'for-each-ref',
+      '--format=%(upstream:track)',
+      'refs/heads/feat/x',
+    ),
+    '[gone]',
+  );
+
+  const result = await attempt(state, {});
+  assert.ok(typeof result === 'object' && !result.cleaned);
+
+  assert.match(
+    await cleanSibling(state, 8),
+    /feat\/x stayed: its branch or remote changed/,
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.equal(await settings(checkout), before);
+  assert.equal(await readFile(plan, 'utf8'), 'git switch -c feat/x\n');
+});
+
+test('a local upstream after publication keeps the branch with a reason', async () => {
+  const state = await registered();
+  const { checkout, tip } = state;
+  await deferAfterWrite(state);
+  await git(checkout, 'branch', '--set-upstream-to=main', 'feat/x');
+  const result = await attempt(state, {});
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /branch or remote changed/);
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.equal(await git(checkout, 'config', 'branch.feat/x.remote'), '.');
+});
+
+test.for(['original', 'replacement'])(
+  'a linked checkout publishes during cleanup of the %s branch',
+  async (kind) => {
+    const state = await registered('untracked base');
+    const { checkout, root, origin, tip } = state;
+    const peer = join(root, 'peer');
+    await git(checkout, 'worktree', 'add', peer, 'main');
+    const plan = join(peer, 'docs/superpowers/plans/x.md');
+    await write(plan, 'git switch -c feat/x\n');
+    const run = commands.runCommand;
+    let published: string | undefined;
+    let redirected = false;
+
+    vi.spyOn(commands, 'runCommand').mockImplementation(
+      async (command, args, options, input) => {
+        if (command !== 'git' || options.cwd !== peer)
+          return run(command, args, options, input);
+
+        // the first status follows the initial proof lookup.
+        if (!published && args.includes('status')) {
+          await deferAfterWrite(state);
+          published = await settings(checkout);
+          await git(checkout, 'switch', '--detach');
+
+          if (kind === 'replacement') await replaceAtTip(state);
+        }
+
+        if (kind !== 'original' || !args.includes('--refmap='))
+          return run(command, args, options, input);
+
+        const original = await git(peer, 'remote', 'get-url', 'origin');
+
+        const set = (url: string) =>
+          git(peer, 'remote', 'set-url', 'origin', url);
+
+        await set(join(root, 'unreachable.git'));
+        redirected = true;
+
+        try {
+          return await run(command, args, options, input);
+        } finally {
+          await set(original);
+        }
+      },
+    );
+
+    const result = await attempt({ ...state, checkout: peer }, {});
+    assert.ok(published);
+    assert.ok(typeof result === 'object');
+
+    if (kind === 'replacement') {
+      assert.equal(result.cleaned, false);
+      assert.match(result.text, /branch or remote changed/);
+      assert.equal(await git(peer, 'rev-parse', 'feat/x'), tip);
+      assert.equal(await settings(peer), published);
+      assert.equal(await readFile(plan, 'utf8'), 'git switch -c feat/x\n');
+
+      return;
+    }
+
+    assert.ok(result.cleaned, result.text);
+    assert.ok(redirected);
+    assert.deepEqual(await branches(peer), ['main']);
+
+    assert.equal(
+      await git(peer, 'rev-parse', 'main'),
+      await git(origin, 'rev-parse', 'main'),
+    );
+  },
+);
+
+test('retained pruning leaves the proof for a later cleanup of the recreated head', async () => {
+  const state = await registered('retained head');
+  const { checkout, tip, plan } = state;
+  await deferAfterWrite(state);
+  await cleanSibling(state, 8);
+  assert.deepEqual(await branches(checkout), ['main']);
+  await assert.rejects(settings(checkout), { code: 1 });
+  await git(checkout, 'branch', '--track', 'feat/x', 'origin/feat/x');
+  const before = await settings(checkout);
+  await git(checkout, 'switch', 'feat/x');
+  const result = await attempt(state, {});
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
+
+  assert.match(
+    await cleanSibling(state, 9),
+    /feat\/x stayed: its branch or remote changed/,
+  );
+
+  assert.equal(await git(checkout, 'rev-parse', 'refs/heads/feat/x'), tip);
+  assert.equal(await settings(checkout), before);
+  assert.equal(await readFile(plan, 'utf8'), 'git switch -c feat/x\n');
+});
+
+test('a later merged commit on the same branch has its own eligibility', async () => {
+  const state = await registered();
+  const { checkout, other, root, gh } = state;
+  await deferAfterWrite(state);
+  await git(checkout, 'commit', '--allow-empty', '-m', 'successor');
+  const next = await git(checkout, 'rev-parse', 'HEAD');
+  await git(checkout, 'push', 'origin', 'feat/x');
+  await merge(other, 'feat/x');
+
+  const result = await withGh(root, gh, () =>
+    cleanUpMerge(checkout, request(next, 8), idle),
+  );
+
+  assert.ok(typeof result === 'object' && result.cleaned);
+  assert.deepEqual(await branches(checkout), ['main']);
+});
+
+test.for(['2001-01-01', '2001-01-02', '2001-01-03'])(
+  'a pr merged on %s can clean a head shared with a pr merged on 2001-01-02',
+  async (day, t) => {
+    t.onTestFinished(() => void vi.unstubAllEnvs());
+    vi.stubEnv('GIT_COMMITTER_DATE', '2000-01-01T00:00:00Z');
+
+    const { root, checkout, origin, tip, gh } =
+      await registered('retained head');
+
+    const open = answeringOpenPulls(origin, { 'feat/x': 'echo 1' });
+    const first = { ...request(tip), mergedAt: '2001-01-02T00:00:00Z' };
+
+    const kept = await withGh(root, open, () =>
+      cleanUpMerge(checkout, first, idle, {
+        progress: { openedAt: Date.parse('2000-12-31T00:00:00Z') },
+      }),
+    );
+
+    assert.ok(typeof kept === 'object' && !kept.cleaned);
+    assert.match(kept.text, /still heads an open pull request/);
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/x.merge'),
+      'refs/heads/feat/x',
+    );
+
+    await git(checkout, 'push', 'origin', tip + ':refs/heads/release');
+    const mergedAt = day + 'T00:00:00Z';
+    const pr = { ...request(tip, 8), base: 'release', mergedAt };
+
+    const result = await withGh(root, gh.replace('number=7', 'number=8'), () =>
+      cleanUpMerge(checkout, pr, idle),
+    );
+
+    assert.ok(typeof result === 'object' && result.cleaned);
+    assert.deepEqual(await branches(checkout), ['main', 'release']);
+  },
+);
+
+test('a failed archive or config rename leaves the prior proof and permits a fresh retry', async () => {
+  const state = await registered();
+  const { checkout, tip } = state;
+  await deferAfterWrite(state);
+  const current = () => git(checkout, 'config', '--local', 'witch.mergeproof');
+  const prior = await current();
+  await git(checkout, 'branch', '--unset-upstream');
+  const run = commands.runCommand;
+  const occupied = join(state.root, 'occupied');
+  await write(occupied, 'occupied');
+  let file: string | undefined;
+
+  const stub = vi
+    .spyOn(commands, 'runCommand')
+    .mockImplementation(async (command, args, options, input) => {
+      if (command === process.execPath && args[0] === '-e') {
+        if (!file) {
+          const proof = JSON.parse(args.at(-1)!) as {
+            archive: { file: string };
+          };
+
+          file = proof.archive.file;
+          await symlink(occupied, file);
+        } else {
+          const program = args[1]!.replace(
+            'fs.renameSync(lock, target)',
+            'fs.renameSync(lock, target + "/missing")',
+          );
+
+          args = [args[0], program, ...args.slice(2)];
+        }
+      }
+
+      return run(command, args, options, input);
+    });
+
+  const next = () =>
+    withGh(state.root, state.gh, () =>
+      cleanUpMerge(checkout, request(tip, 8), idle, { progress: opened() }),
+    );
+
+  await assert.rejects(next(), /Could not record the merged branch identity/);
+  assert.ok(file);
+  assert.equal(await readFile(file, 'utf8'), 'occupied');
+  await assert.rejects(settings(checkout), { code: 1 });
+  await rm(file);
+  await write(file, 'occupied');
+  await assert.rejects(next(), /Incomplete merged branch history/);
+  assert.equal(await readFile(file, 'utf8'), 'occupied');
+  await rm(file);
+  await assert.rejects(next(), /Could not update Git config/);
+  stub.mockRestore();
+  assert.equal(await readFile(file, 'utf8'), prior + '\n');
+  assert.equal(await current(), prior);
+  await assert.rejects(settings(checkout), { code: 1 });
+  const done = await next();
+  assert.ok(typeof done === 'object' && done.cleaned);
+  assert.deepEqual(await branches(checkout), ['main']);
+  assert.equal(await readFile(file, 'utf8'), prior + '\n');
+});
+
+test.for(['head', 'base'])(
+  'fresh cleanup on the %s pins the base despite a whole-URL rewrite',
+  async (where) => {
+    const state = await registered('untracked base');
+    const { root, checkout, origin } = state;
+    const transport = join(root, 'transport');
+
+    await write(
+      join(root, 'ssh'),
+      `#!/bin/sh
+echo "$@" >> ${quote(transport)}
+case "$*" in
+  *evil.test*) exit 1 ;;
+  *git-upload-pack*) exec git upload-pack ${quote(origin)} ;;
+  *) exit 1 ;;
+esac
+`,
+    );
+
+    await git(
+      checkout,
+      'config',
+      'url.git@evil.test:o/other.git.insteadOf',
+      'git@github.test:o/r.git',
+    );
+
+    await git(checkout, 'config', 'url.git@github.test:.insteadOf', 'gh:');
+    await git(checkout, 'remote', 'set-url', 'origin', 'gh:o/r.git');
+    await deferAfterWrite(state);
+
+    if (where === 'base') await git(checkout, 'switch', 'main');
+
+    const result = await withGit(
+      root,
+      ['--refmap='],
+      `const set = url => {
+         if (run(['remote', 'set-url', 'origin', url]).status !== 0) process.exit(2);
+       };
+       set('git@evil.test:o/other.git');
+       const fetched = run(args);
+       set('gh:o/r.git');
+       process.exit(fetched.status ?? 1);`,
+      () => attempt(state, {}),
+    );
+
+    assert.ok(typeof result === 'object' && result.cleaned);
+    const log = await readFile(transport, 'utf8');
+    assert.match(log, /git@github\.test .*o\/r\.git/);
+    assert.doesNotMatch(log, /evil\.test/);
+
+    assert.equal(
+      await git(checkout, 'rev-parse', 'main'),
+      await git(origin, 'rev-parse', 'main'),
+    );
+
+    assert.deepEqual(await branches(checkout), ['main']);
+  },
+);
 
 test('a no-track replacement made after the switch keeps its branch and plan', async () => {
   const state = await registered();
@@ -328,7 +791,7 @@ test.for([
 ])(
   'the base fetch applies insteadOf once for a configured URL of $configured',
   async ({ configured, prefix, target }) => {
-    const state = await registered(true);
+    const state = await registered('untracked base');
     const { root, origin, checkout, plan } = state;
 
     await write(
@@ -373,7 +836,7 @@ esac
 );
 
 test('a remote repointed during the base fetch stops the fallback', async () => {
-  const state = await registered(true);
+  const state = await registered('untracked base');
   const { root, checkout, other } = state;
   const evil = join(root, 'evil.git');
   await git(root, 'clone', '--bare', other, evil);
@@ -398,7 +861,7 @@ test('a remote repointed during the base fetch stops the fallback', async () => 
 });
 
 test('a configured URL named like a remote is fetched by the saved endpoint while origin temporarily changes', async () => {
-  const state = await registered(true);
+  const state = await registered('untracked base');
   const { root, checkout, origin, other, tip } = state;
   const evil = join(root, 'evil.git');
   await git(root, 'clone', '--bare', other, evil);
@@ -448,7 +911,7 @@ esac
 });
 
 test('a rewrite rule changed during the base fetch and does not redirect the fallback fetch', async () => {
-  const state = await registered(true);
+  const state = await registered('untracked base');
   const { root, checkout, origin, other, tip } = state;
   const evil = join(root, 'evil.git');
   await git(root, 'clone', '--bare', other, evil);
@@ -519,21 +982,25 @@ test('tracked edits that arrive after the watch status keep the config unwritten
 test('an edit made during the write checks keeps the config unwritten', async () => {
   const state = await registered();
   const { root, checkout } = state;
+  const progress = opened();
   const [tracked] = (await git(checkout, 'ls-files')).split('\n');
 
   const result = await withGit(
-    root,
+    join(root, 'editor'),
     ['--untracked-files=no'],
     `require('node:fs').appendFileSync(${JSON.stringify(join(checkout, tracked!))}, 'edited\\n');`,
-    () => attempt(state, opened()),
+    () => attempt(state, progress),
   );
 
   assert.equal(result, 'edited');
   await assert.rejects(settings(checkout), { code: 1 });
+  await git(checkout, 'restore', tracked!);
+  const retried = await attempt(state, progress);
+  assert.ok(typeof retried === 'object' && retried.cleaned);
 });
 
 test('the base fetch keeps the named remote transport settings', async () => {
-  const state = await registered(true);
+  const state = await registered('untracked base');
   const { root, checkout, origin } = state;
   const marker = join(root, 'uploadpack-used');
 
@@ -617,7 +1084,7 @@ test('a config change between the digest read and the write defers the cleanup u
   );
 
   assert.equal(first, 'retry');
-  assert.match(progress.deferred!, /Git config changed/);
+  assert.match(progress.deferred!, /Git config or merge proof history changed/);
   assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
   await assert.rejects(settings(checkout), { code: 1 });
   const done = await attempt(state, progress);
@@ -987,7 +1454,7 @@ test.for([
 );
 
 test('a remote that clears an inherited URL before setting its own is fetched by the active URL', async () => {
-  const state = await registered(true);
+  const state = await registered('untracked base');
   const { checkout, origin } = state;
   await git(checkout, 'config', '--unset-all', 'remote.origin.url');
 

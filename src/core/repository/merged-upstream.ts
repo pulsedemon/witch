@@ -1,46 +1,41 @@
 import { errorMessage } from '../../errors.js';
-import { branchLogArgs, branchLogDigest, headGit } from './branch-refs.js';
+import { headGit } from './branch-refs.js';
 import { changed as edited, gitIn, read, unlessExit1 } from './checkout-git.js';
 import type { Git, lockCheckout } from './checkout-git.js';
 import { runCommand } from './command.js';
 import {
   keepBranch,
-  matchesRegisteredHead,
   mergesOf,
   publishedAt,
   pushesToRequest,
-  registeredRemote,
   soleFetchRemote,
   unconfiguredRemote,
 } from './head-retention.js';
 import type { MergeCleanup } from './merged.js';
 import type { PullRequest } from './pull-requests.js';
+import {
+  matchesRegisteredHead,
+  registeredLog,
+  registeredRemote,
+  registeredTracking,
+  registrationProof,
+} from './registered-head.js';
+import type { RegisteredHead } from './registered-head.js';
 import { configEnv } from './repository.js';
 import { publishTracking } from './tracking-write.js';
 
 type CheckoutLock = NonNullable<Awaited<ReturnType<typeof lockCheckout>>>;
 
-/** a copy, rename or forced creation can inherit reflog entries from the previous branch. */
-async function registeredLog(git: Git, branch: string, openedAt: number) {
-  const log = await git(...branchLogArgs(branch));
-  const suffix = ` to refs/heads/${branch}`;
+export function rememberUpstream(
+  progress: MergeCleanup,
+  branch: string,
+  binding: RegisteredHead,
+) {
+  progress.upstreamWritten = { ...binding, state: 'published' };
+  progress.remote = progress.upstreamWritten;
+  progress.tracked = registeredTracking(branch, binding);
 
-  const established = log.split('\n').find((row) => {
-    const message = row.slice(row.indexOf('\0') + 1);
-
-    return (
-      message.startsWith('branch: Created from ') ||
-      message.startsWith('branch: Reset to ') ||
-      ((message.startsWith('Branch: copied ') ||
-        message.startsWith('Branch: renamed ')) &&
-        message.endsWith(suffix))
-    );
-  });
-
-  const second = established?.split('\0', 1)[0]?.match(/@\{(\d+)\}$/)?.[1];
-
-  if (second !== undefined && Number(second) < Math.floor(openedAt / 1000))
-    return branchLogDigest(log);
+  return progress.tracked.upstream;
 }
 
 async function publishable(git: Git, request: PullRequest) {
@@ -130,6 +125,18 @@ export async function publishRegisteredUpstream(
   let outcome: Awaited<ReturnType<typeof publishTracking>>;
 
   try {
+    const registration = await registrationProof(
+      git,
+      request,
+      openedAt,
+      write,
+      closing,
+    );
+
+    if (!registration) return changed();
+
+    if (await blocked()) return 'blocked';
+
     outcome = await publishTracking({
       git: live,
       env,
@@ -142,8 +149,7 @@ export async function publishRegisteredUpstream(
         remote: name,
         base: '',
         commit,
-        allowAbsentRef: true,
-        reflog,
+        registration,
       },
       verify: async () =>
         (await publishable(live, request)) === name &&
@@ -179,21 +185,13 @@ export async function publishRegisteredUpstream(
       return 'blocked';
     }
 
-    progress.deferred = 'Git config changed during the upstream write';
+    progress.deferred =
+      'Git config or merge proof history changed during the upstream write';
 
     return 'blocked';
   }
 
-  write.state = 'published';
-  const tracking = `refs/remotes/${name}/${branch}`;
-  progress.remote = write;
-
-  progress.tracked = {
-    name,
-    url: write.url,
-    merge: `refs/heads/${branch}`,
-    upstream: tracking,
-  };
+  const tracking = rememberUpstream(progress, branch, write);
 
   const confirmation = AbortSignal.any(
     [git.signal, closing, AbortSignal.timeout(30_000)].filter(
