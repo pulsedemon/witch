@@ -322,6 +322,11 @@ test('a requested verification pass settles with the final correction digests in
   assert.equal(h.rounds.length, 2);
   assert.equal((await h.lines())[6], 'fixed suggestion');
 
+  assert.doesNotMatch(
+    h.correctionPrompts().at(-1)!,
+    /Plan review refused by the hold/,
+  );
+
   assert.match(
     reported(h),
     /settled: round 2 found no blockers in a verification pass · final targets differ from the snapshot reviewers checked/,

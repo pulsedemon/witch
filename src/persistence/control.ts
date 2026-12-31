@@ -1301,14 +1301,15 @@ export class ControlHost {
       await this.reply(id, outcome, taken, exchange, (written) => {
         if (!published) return;
 
-        if (written >= expiry(request) || outcome.kind === 'not-handled')
-          published(undefined);
+        if (outcome.kind === 'not-handled') published(undefined);
+        // a late callback can follow a client read that validated and unlinked before the deadline
         else if (
           request.version === 1 &&
           outcome.kind === 'familiar-registered' &&
           outcome.owned
         )
           this.awaitReceipt(request, outcome, published);
+        else if (written >= expiry(request)) published(undefined);
         else published(outcome);
       });
     } finally {
@@ -1319,7 +1320,7 @@ export class ControlHost {
       this.slow?.(controlTiming(exchange, request, 'replied'));
   }
 
-  /** only the v1 client removes its inbox entry before host expiry, after validating the reply. */
+  /** before host cleanup, a v1 client removes its inbox entry only after validating the reply. */
   private awaitReceipt(
     request: ControlRequest,
     outcome: ControlOutcome,

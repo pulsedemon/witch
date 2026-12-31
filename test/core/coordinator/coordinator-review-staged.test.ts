@@ -461,7 +461,7 @@ test('a later request on a branch carries the blocking findings of its earlier u
   for (const prompt of prompts.slice(0, 2))
     assert.match(
       prompt,
-      /Start no code review of your own. Required plan reviews still apply. On Claude, stage its draft and brief in session scratch, not the checkout, and launch it in the background .* keep this turn open until it ends: poll with foreground commands.*within 10 minutes after its output stops growing, the attempt failed. Only a completed notice with exit code 0 counts/,
+      /Start no code review of your own. Required plan reviews still apply. On Claude, stage its draft and brief in session scratch, not the checkout, and launch it in the background .* Once the launch starts a background task, keep this turn open: poll with foreground commands.*within 10 minutes after its output stops growing, the attempt failed. Only a completed notice with exit code 0 counts/,
     );
 
   assert.match(
@@ -469,7 +469,16 @@ test('a later request on a branch carries the blocking findings of its earlier u
     /earlier 1, now 1.*check citations to earlier corrections.*verified current blocker.*fix that cause/,
   );
 
-  assert.doesNotMatch(prompts[1]!, /plan review[^.]*prevent/);
+  assert.match(
+    prompts[1]!,
+    /If the hold defers a required plan reviewer[^.]*reply only with `Plan review refused by the hold`[^.]*omitting the JSON/,
+  );
+
+  assert.match(
+    prompts[1]!,
+    /For every reply other than a required plan-review refusal, end with a fenced json block/,
+  );
+
   const reports = h.correctionReports();
   assert.doesNotMatch(reports[0]!, /Earlier discovery/);
 

@@ -15,6 +15,7 @@ import {
 import {
   checkCorrectionInputs,
   checkedReferences,
+  checkoutChanges,
   checkoutListing,
   watchCorrection,
   checkScreen,
@@ -45,6 +46,7 @@ import {
   repairReport,
   discoveryCarry,
   lineCount,
+  planReviewRefused,
   repeatsDecline,
   reviewerFindings,
   reviewerProblem,
@@ -1099,16 +1101,23 @@ async function runReview(
       if ((corrects || conflict) && modesChanged(snapshot, afterReviewers))
         return modeStop('a target’s file mode changed while reviewers read it');
 
-      if (allowExpansion && !verification && sentBlockers.length)
-        correctionListing = await checkoutListing(source, signal).then(
-          (listing) => ({ listing }),
-          (error: unknown) => {
-            if (signal.aborted || error instanceof NativeStopTimeout)
-              throw error;
+      const preCorrectionListing =
+        !verification &&
+        sentBlockers.length &&
+        !conflict &&
+        (allowExpansion || host.planReviewRefused)
+          ? await checkoutListing(source, signal).then(
+              (listing) => ({ listing }),
+              (error: unknown) => {
+                if (signal.aborted || error instanceof NativeStopTimeout)
+                  throw error;
 
-            return { error };
-          },
-        );
+                return { error };
+              },
+            )
+          : undefined;
+
+      if (allowExpansion) correctionListing = preCorrectionListing;
 
       const changes =
         adds || (conflict && corrects)
@@ -1288,7 +1297,6 @@ async function runReview(
 
       if ('invalid' in expanded) return stopped(expanded.invalid);
 
-      // without an expansion, an unapplied blocker stops below, counting toward the blocker loop limit
       const proceeds =
         expanded.length > 0 ||
         !unchanged ||
@@ -1346,8 +1354,57 @@ async function runReview(
       verification = { texts: checkedOut, blockers: sentBlockers, declined };
 
       if (declined.length < sentBlockers.length && unchanged) {
-        const outcome = stopped('the blockers were not applied');
-        blockerStop(sentBlockers.length - declined.length, false);
+        const refusedPlanReview = answer.trim() === planReviewRefused;
+
+        if (refusedPlanReview) {
+          if (modesChanged(afterReviewers, corrected)) return modeStop();
+
+          const invalid = await (async () => {
+            try {
+              if (preCorrectionListing && 'error' in preCorrectionListing)
+                throw preCorrectionListing.error;
+
+              if (tip && (await reviewTip(root, signal)) !== tip)
+                return 'the prepared review commit changed';
+
+              const outside = preCorrectionListing
+                ? await checkoutChanges(
+                    source,
+                    signal,
+                    preCorrectionListing.listing,
+                    metadata,
+                  )
+                : [];
+
+              if (outside.length)
+                return `files outside the review targets changed: ${JSON.stringify(outside)}`;
+
+              await context?.checkSources(corrected.metadata, signal);
+              await checkCorrectionInputs(corrected, read, inputs);
+
+              if (tip && (await reviewTip(root, signal)) !== tip)
+                return 'the prepared review commit changed';
+            } catch (error) {
+              if (signal.aborted || error instanceof NativeStopTimeout)
+                throw error;
+
+              return `the checkout could not be verified after the plan-review refusal: ${errorMessage(error)}`;
+            }
+          })();
+
+          if (invalid) return withBlockers(stopped(invalid));
+
+          host.planReviewRefused?.();
+        }
+
+        const outcome = stopped(
+          refusedPlanReview
+            ? 'the review hold refused a required plan review'
+            : 'the blockers were not applied',
+        );
+
+        if (!refusedPlanReview)
+          blockerStop(sentBlockers.length - declined.length, false);
 
         if (host.requested && !host.deferred?.discovery.declined.length)
           host.retain(describeDiscoveryBlockers(verification));

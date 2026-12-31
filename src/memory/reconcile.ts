@@ -231,6 +231,7 @@ export async function resolveNotes(
   const stages = new Map<string, Map<string, string>>();
   const resolved = new Map<string, string>();
   const drafts = new Map<string, string>();
+  const lastEol = new Map<string, string>();
   const passages: ConflictPassage[] = [];
   const label = randomUUID();
   const failed = { complete: false, resolved };
@@ -371,12 +372,19 @@ export async function resolveNotes(
     )
       continue;
 
-    drafts.set(
-      path,
-      !accepted.endsWith('\n') && !mine.endsWith('\n')
-        ? draft.replace(new RegExp('(' + label + '\\d+)\\r?\\n$'), '$1')
-        : draft,
-    );
+    const open = !accepted.endsWith('\n') && !mine.endsWith('\n');
+
+    const last = open
+      ? new RegExp('(\\r?\\n)?' + label + '\\d+(\\r?\\n)$').exec(draft)
+      : null;
+
+    drafts.set(path, last ? draft.slice(0, -last[2]!.length) : draft);
+
+    if (last)
+      lastEol.set(
+        path,
+        last[1] ?? (/\r\n/.test(accepted + mine) ? '\r\n' : '\n'),
+      );
   }
 
   if (!safe || resolved.size + drafts.size !== stages.size) return failed;
@@ -420,8 +428,9 @@ export async function resolveNotes(
           if (!replacement) return '';
 
           return (
-            replacement.replace(/\r?\n$/, '').replace(/\r?\n/g, eol || '\n') +
-            eol
+            replacement
+              .replace(/\r?\n$/, '')
+              .replace(/\r?\n/g, eol || lastEol.get(path)!) + eol
           );
         },
       );

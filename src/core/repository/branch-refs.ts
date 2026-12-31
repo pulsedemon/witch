@@ -106,10 +106,16 @@ export function checkRef(ref: string) {
 const section = (branch: string) =>
   `^branch\\.${escapeRegExp(branch)}\\.[^.]+$`;
 
-/** the branch's config section as NUL-separated entries, or '' when it has none. */
-export const branchConfig = (git: Git, branch: string) =>
+/** NUL-separated branch config entries, optionally preceded by their origins. */
+export const branchConfig = (git: Git, branch: string, origins = false) =>
   unlessExit1(
-    headGit(git, branch)('config', '--null', '--get-regexp', section(branch)),
+    headGit(git, branch)(
+      'config',
+      '--null',
+      ...(origins ? ['--show-origin'] : []),
+      '--get-regexp',
+      section(branch),
+    ),
     '',
   );
 
