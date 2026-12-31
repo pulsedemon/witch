@@ -205,7 +205,9 @@ export class FamiliarRun {
    */
   owner?: {
     readonly released: boolean;
-    carrierRegistered?(): void;
+    carrierRegistered?(confirmedTool?: string): void;
+
+    awaitingFailedExit?(): void;
 
     commandEnded(): void;
 

@@ -28,7 +28,7 @@ import {
 } from './registered-head.js';
 import type { RegisteredHead } from './registered-head.js';
 import { configEnv } from './repository.js';
-import { publishTracking } from './tracking-write.js';
+import { publishTracking, UnpublishedTrackingWrite } from './tracking-write.js';
 import {
   lockUpstreamObservation,
   upstreamObservation,
@@ -225,6 +225,8 @@ export async function publishRegisteredUpstream(
       return 'blocked';
     }
 
+    if (error instanceof UnpublishedTrackingWrite) write.state = 'declined';
+
     if (write.state === 'writing') progress.unconfirmed = true;
 
     git.signal?.throwIfAborted();
@@ -244,7 +246,7 @@ export async function publishRegisteredUpstream(
     }
 
     progress.deferred =
-      'Git config or merge proof history changed during the upstream write';
+      'the branch, remote-tracking ref, Git config or merge proof history changed during the upstream write';
 
     return 'blocked';
   }

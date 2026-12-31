@@ -14,8 +14,10 @@ const askVisibility = '\u001b[?998n';
 const recheckVisibility = 2000;
 /** how long after a press another on its cell still counts with it, as a double or triple click. */
 const repeatWithin = 500;
-// eslint-disable-next-line no-control-regex
-const report = /\u001b\[<(\d+);(\d+);(\d+)([Mm])|\u001b\[\?999;(\d+)n/g;
+
+const report =
+  // eslint-disable-next-line no-control-regex
+  /\u001b\[<(\d+);(\d+);(\d+)([Mm])|\u001b\[\?999;(\d+)n|\u001b\[(20[01])~/g;
 
 // reject each Escape run once to keep non-mouse input linear
 const partial =
@@ -26,6 +28,7 @@ const partial =
 const cursorPrefix = /\u001b\[\d+(?:;\d*)?$/;
 // eslint-disable-next-line no-control-regex
 const response = /\u001b\[(?:(20[01])~|(\d+);\d+R|0n)/g;
+const pasteEnd = '\u001b[201~';
 
 export interface Cell {
   /** zero-based cell. */
@@ -58,7 +61,8 @@ interface Source {
  * vertical wheel steps emit `wheel` with the row delta (-1 up, 1 down) and cell.
  * other reports emit `hover` with the cell and whether no button is held.
  * visibility reports emit `visible` with whether the pane may be seen, which any state but 2, not visible, allows.
- * ambiguous escape prefixes wait 20 ms for mouse input before reaching Ink.
+ * an ambiguous Escape prefix reaches Ink after 20 ms. a started mouse or visibility report waits for its end,
+ * a split paste opener waits for more input, and inside a paste so does a possible terminator.
  */
 export class MouseInput extends EventEmitter {
   readonly isTTY = true;
@@ -77,8 +81,11 @@ export class MouseInput extends EventEmitter {
   /** a redraw waits for the cursor reply that places its frame. */
   private heldRedraw: (() => void) | undefined;
   private pasting = false;
+  /** reports inside a paste are pasted text. */
+  private inPaste = false;
   private text = '';
   private pending = '';
+  private heldPasteEnd = '';
   private escapeTimer: ReturnType<typeof setTimeout> | undefined;
   /** the cell still eligible for a click on release. */
   private pressed: Cell | undefined;
@@ -166,7 +173,7 @@ export class MouseInput extends EventEmitter {
     const text = this.text;
     this.text = '';
 
-    // leave the reports for Ink to consume, and pasted text for its paste handler.
+    // leave reports for Ink to consume and pasted text for its paste handler
     for (const [, paste, row] of text.matchAll(response)) {
       if (paste) this.pasting = paste === '200';
       else if (this.pasting) continue;
@@ -191,10 +198,10 @@ export class MouseInput extends EventEmitter {
       clearTimeout(this.cursorDeadline);
       this.heldRedraw = this.cursor = this.nextCursor = undefined;
       this.receivedStatus = this.sentStatus;
-      this.pasting = false;
+      this.pasting = this.inPaste = false;
       clearTimeout(this.escapeTimer);
       this.escapeTimer = undefined;
-      this.pending = '';
+      this.pending = this.heldPasteEnd = '';
     }
 
     this.source.setRawMode(mode);
@@ -216,6 +223,21 @@ export class MouseInput extends EventEmitter {
   private receive(chunk: string): void {
     clearTimeout(this.escapeTimer);
     this.escapeTimer = undefined;
+
+    if (this.heldPasteEnd) {
+      const joined = this.heldPasteEnd + chunk;
+      const suffix = joined.slice(this.heldPasteEnd.lastIndexOf('\u001b'));
+
+      if (suffix.startsWith(pasteEnd)) chunk = joined;
+      else if (pasteEnd.startsWith(suffix)) {
+        this.heldPasteEnd = joined;
+
+        return;
+      } else this.text += this.heldPasteEnd;
+
+      this.heldPasteEnd = '';
+    }
+
     let data = this.pending + chunk;
 
     this.pending =
@@ -227,10 +249,25 @@ export class MouseInput extends EventEmitter {
     if (
       this.pending &&
       !/[<?]/.test(this.pending) &&
+      this.pending !== '\u001b[20' &&
       this.pending !== '\u001b[200'
     ) {
       this.escapeTimer = setTimeout(() => {
         this.escapeTimer = undefined;
+
+        // Ink waits for the paste to end, so keep its split terminator too.
+        if (
+          this.inPaste &&
+          pasteEnd.startsWith(
+            this.pending.slice(this.pending.lastIndexOf('\u001b')),
+          )
+        ) {
+          this.heldPasteEnd = this.pending;
+          this.pending = '';
+
+          return;
+        }
+
         this.text += this.pending;
         this.pending = '';
         this.emit('readable');
@@ -245,11 +282,19 @@ export class MouseInput extends EventEmitter {
     for (const match of data.matchAll(report)) {
       this.text += data.slice(end, match.index);
       end = match.index + match[0].length;
+      const [, code, x, y, kind, visibility, boundary] = match;
+
+      if (boundary || this.inPaste) {
+        if (boundary === (this.inPaste ? '201' : '200'))
+          this.inPaste = !this.inPaste;
+
+        this.text += match[0];
+
+        continue;
+      }
 
       // the keys before a report reach Ink first, so a Cmd+C after a drag in the same read copies what it selected
       if (this.text) this.emit('readable');
-
-      const [, code, x, y, kind, visibility] = match;
 
       if (visibility) {
         this.emit('visible', visibility !== '2');

@@ -235,8 +235,10 @@ export class ClaudeProjection {
     if (task.run_id) this.runs.set(task.task_id, task.run_id);
 
     // a workflow holds off idle as a familiar does, though its agents never reach the stream
-    if (task.task_type === 'local_workflow') this.workflows.add(task.task_id);
-    else {
+    if (task.task_type === 'local_workflow') {
+      this.workflows.add(task.task_id);
+      this.options.onEvent({ type: 'workflow-started' });
+    } else {
       this.subagent({
         id: task.task_id,
         parent: task.parent_task_id,

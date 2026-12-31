@@ -1153,16 +1153,27 @@ for (const replacement of [false, true])
     assert.equal(await exists(plan), replacement);
   });
 
-test('a cleanup interrupted after removing branch config keeps replacement config and plans', async ({
-  signal,
-}) => {
-  const { root, checkout, tip, plan, progress } = await switched();
-  const removed = join(root, 'config-removed');
+for (const afterSwitch of [true, false])
+  test(`a cleanup interrupted after removing branch config keeps replacement config and plans ${afterSwitch ? 'after its switch' : 'when the branch was already gone'}`, async ({
+    signal,
+  }) => {
+    const { root, checkout, tip, plan, progress } = await (afterSwitch
+      ? switched()
+      : planned());
 
-  await withGit(
-    root,
-    ['--remove-section'],
-    `
+    if (!afterSwitch) {
+      await git(checkout, 'switch', 'main');
+      await git(checkout, 'branch', '-D', 'feat/x');
+      await git(checkout, 'config', 'branch.feat/x.remote', 'origin');
+      await git(checkout, 'config', 'branch.feat/x.merge', 'refs/heads/feat/x');
+    }
+
+    const removed = join(root, 'config-removed');
+
+    await withGit(
+      root,
+      ['--remove-section'],
+      `
 if (args.includes('branch.feat/x')) {
   const result = run(args);
   if (result.status !== 0) process.exit(result.status ?? 1);
@@ -1170,29 +1181,31 @@ if (args.includes('branch.feat/x')) {
   spawnSync('/bin/sleep', ['30']);
   process.exit(0);
 }
-`,
-    () => interrupt(signal, checkout, tip, removed, progress),
-  );
+  `,
+      () => interrupt(signal, checkout, tip, removed, progress),
+    );
 
-  assert.equal(progress.unset, '');
-  assert.equal(await exists(plan), true);
-  await git(checkout, 'config', 'branch.feat/x.merge', 'refs/heads/main');
+    assert.equal(progress.unset, '');
+    assert.equal(await exists(plan), true);
+    await git(checkout, 'config', 'branch.feat/x.merge', 'refs/heads/main');
 
-  assert.deepEqual(
-    await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
-    {
-      text: '#7 merged: switched to main and deleted branch feat/x, but its config was replaced, so its config and plans stayed.',
-      cleaned: false,
-    },
-  );
+    assert.deepEqual(
+      await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+      {
+        text: afterSwitch
+          ? '#7 merged: switched to main and deleted branch feat/x, but its config was replaced, so its config and plans stayed.'
+          : '#7 merged: stayed on main. feat/x was already gone, but its config was replaced, so its config and plans stayed.',
+        cleaned: false,
+      },
+    );
 
-  assert.equal(
-    await git(checkout, 'config', 'branch.feat/x.merge'),
-    'refs/heads/main',
-  );
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/x.merge'),
+      'refs/heads/main',
+    );
 
-  assert.equal(await exists(plan), true);
-});
+    assert.equal(await exists(plan), true);
+  });
 
 for (const replacement of [false, true])
   test(`a cleanup interrupted between plans ${replacement ? 'keeps the remaining plan when included config changes' : 'resumes when included config survives unchanged'}`, async ({

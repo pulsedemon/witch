@@ -445,7 +445,7 @@ for (const [status, when] of [
   ['failed', 'interrupt'],
   ['failed', 'close'],
 ] as const)
-  test(`a reviewer that ${status === 'completed' ? 'completes' : 'fails'} ${when === 'interrupt' ? 'while its mailbox is open needs no rerun' : 'after the switch closes its mailbox keeps its round'}`, async (t) => {
+  test(`a reviewer that ${status === 'completed' ? 'completes' : 'fails'} ${when === 'interrupt' ? 'before the native disconnect needs no rerun' : 'during the native disconnect keeps its round'}`, async (t) => {
     const { coordinator: c, a, b, root, project } = await unitFixture();
     t.onTestFinished(() => c.close());
     const gate = (a.gate = new TurnGate());
@@ -859,41 +859,32 @@ const reviewer = {
 
 const reviewerCases: [string, (work: SwitchWork) => void, boolean][] = [
   [
-    'fails after admission reopens drops',
+    'fails during disconnect keeps',
     (work) => {
-      work.closeAdmission();
-      work.openAdmission();
+      work.beginDisconnect();
       work.observe({ ...reviewer, status: 'failed' });
     },
-    false,
+    true,
   ],
   [
-    'fails during a drain the switch rolls back drops',
+    'completes then fails during disconnect keeps',
     (work) => {
-      work.closeAdmission();
-      work.observe({ ...reviewer, status: 'failed' });
-      work.openAdmission();
-    },
-    false,
-  ],
-  [
-    'completes then fails once admission closed keeps',
-    (work) => {
-      work.closeAdmission();
+      work.beginDisconnect();
       work.observe({ ...reviewer, status: 'completed' });
       work.observe({ ...reviewer, status: 'failed' });
     },
     true,
   ],
   [
-    'the switch interrupt stops before admission closes keeps',
+    'the switch interrupt stops before disconnect keeps',
     (work) => work.observe({ ...reviewer, status: 'stopped' }),
     true,
   ],
   [
-    'completes then fails before admission closes keeps',
+    'completes then fails and is captured again before disconnect keeps',
     (work) => {
       work.observe({ ...reviewer, status: 'completed' });
+      work.observe({ ...reviewer, status: 'failed' });
       work.observe({ ...reviewer, status: 'failed' });
     },
     true,
@@ -911,6 +902,97 @@ for (const [name, events, stops] of reviewerCases)
     work.observe(reviewer);
     events(work);
     assert.equal(work.stops, stops);
+  });
+
+for (const closed of [false, true])
+  test(`a reviewer that fails during the drain ${closed ? 'after source closure leaves an' : 'with the source still live leaves no'} interrupted round`, async (t) => {
+    const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+    const { coordinator: c, coordination, a, b } = await f.start();
+    await c.send('review the plan');
+
+    const {
+      session,
+      options: { cwd, onEvent },
+    } = a.sessions[0]!;
+
+    const drain = coordination.quiesce.bind(coordination);
+
+    vi.spyOn(coordination, 'quiesce').mockImplementationOnce(
+      async (switching) => {
+        const finish = await drain(switching);
+        const { subagent } = await register(f.root, cwd, onEvent, header);
+        const command = { ...timer, familiars: [subagent.id] };
+        onEvent({ type: 'command', command });
+
+        if (closed) await session.close();
+
+        onEvent({
+          type: 'subagent',
+          subagent: { ...subagent, status: 'failed' },
+        });
+
+        onEvent({ type: 'command', command: { ...command, status: 'failed' } });
+
+        return finish;
+      },
+    );
+
+    await c.selectModel(choice);
+    assert.equal(c.snapshot.conversation?.agent, 'b');
+    await c.send('continue');
+    const context = b.inputs.map((input) => input.context).join('\n');
+
+    if (closed) assert.match(context, /Reroute the recorded round/);
+    else
+      assert.doesNotMatch(
+        context,
+        /interrupted a plan review|Reroute the recorded round/,
+      );
+  });
+
+for (const closed of [false, true])
+  test(`a reviewer stopped and then failed during the drain ${closed ? 'after source closure' : 'with the source still live'} keeps its round`, async (t) => {
+    const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+    const { coordinator: c, coordination, a, b } = await f.start();
+    await c.send('review the plan');
+
+    const {
+      session,
+      options: { cwd, onEvent },
+    } = a.sessions[0]!;
+
+    const drain = coordination.quiesce.bind(coordination);
+
+    vi.spyOn(coordination, 'quiesce').mockImplementationOnce(
+      async (switching) => {
+        const finish = await drain(switching);
+        const { subagent } = await register(f.root, cwd, onEvent, header);
+        const command = { ...timer, familiars: [subagent.id] };
+        onEvent({ type: 'command', command });
+
+        if (closed) await session.close();
+
+        onEvent({
+          type: 'subagent',
+          subagent: { ...subagent, status: 'stopped' },
+        });
+
+        onEvent({
+          type: 'subagent',
+          subagent: { ...subagent, status: 'failed' },
+        });
+
+        onEvent({ type: 'command', command: { ...command, status: 'failed' } });
+
+        return finish;
+      },
+    );
+
+    await c.selectModel(choice);
+    assert.equal(c.snapshot.conversation?.agent, 'b');
+    await c.send('continue');
+    const context = b.inputs.map((input) => input.context).join('\n');
+    assert.match(context, /Reroute the recorded round/);
   });
 
 for (const late of ['listed', 'completed'] as const)

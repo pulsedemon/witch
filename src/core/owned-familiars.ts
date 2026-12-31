@@ -66,9 +66,10 @@ interface Owned {
   endRow?: string;
   /** the native tool call of the command that did nothing but launch the run, whose output is the wrapper's alone. */
   tool?: string;
-  /** set while the carrier's registration still needs its reply, with eligibility at slot admission. */
-  wakeOnReply?: boolean;
-  registrationFailed?: true;
+  /** eligibility before the receipt, or the wake's sequence after it. */
+  carrierWake?: boolean | number;
+  awaitingFailedExit?: true;
+  receiptAccepted?: boolean;
 }
 
 interface Inspection {
@@ -152,6 +153,7 @@ export class OwnedFamiliars implements FamiliarOwner {
   /** the runtime switch attempts holding the released runs, since a replaced attempt ends after its replacement began. */
   private holds = 0;
   unblockedCarriers = 0;
+  publishingAdmission = false;
 
   constructor(
     /** undefined while no connected session can launch a familiar. */
@@ -214,26 +216,64 @@ export class OwnedFamiliars implements FamiliarOwner {
 
   get registering(): boolean {
     return [...this.owned.values()].some(
-      (item) => item.wakeOnReply !== undefined && !item.closed && running(item),
+      (item) =>
+        typeof item.carrierWake === 'boolean' && !item.closed && running(item),
+    );
+  }
+
+  get awaitingCarrierExit(): boolean {
+    return [...this.owned.values()].some(
+      (item) =>
+        item.awaitingFailedExit &&
+        item.receiptAccepted !== false &&
+        !item.closed &&
+        item.released !== 'taken',
+    );
+  }
+
+  get switchWaiting(): boolean {
+    return this.registering || this.awaitingCarrierExit;
+  }
+
+  carrierWakeSince(sequence: number): boolean {
+    return [...this.owned.values()].some(
+      (item) =>
+        typeof item.carrierWake === 'number' &&
+        item.carrierWake > sequence &&
+        !item.closed,
     );
   }
 
   /** a worker can start and finish before the host sees the wrapper's acknowledgement. */
   cancelCarrierWakes(): void {
+    for (const item of this.owned.values()) {
+      if (item.carrierWake === true) item.carrierWake = false;
+      else if (typeof item.carrierWake === 'number') delete item.carrierWake;
+    }
+  }
+
+  armCarrierWakes(): void {
+    if (!this.registering || !this.canInterrupt?.()) return;
+
     for (const item of this.owned.values())
-      if (item.wakeOnReply) item.wakeOnReply = false;
+      if (item.carrierWake === false) item.carrierWake = true;
   }
 
   private registered(run: string, accepted: boolean): void {
     this.registrations.delete(run);
     const item = this.owned.get(run);
 
-    if (item?.wakeOnReply !== undefined) {
-      if (!accepted) item.registrationFailed = true;
-      else if (item.wakeOnReply && !item.closed && running(item))
-        this.unblockedCarriers++;
+    if (item) {
+      item.receiptAccepted = accepted;
 
-      delete item.wakeOnReply;
+      if (
+        accepted &&
+        item.carrierWake === true &&
+        !item.closed &&
+        running(item)
+      )
+        item.carrierWake = ++this.unblockedCarriers;
+      else if (typeof item.carrierWake === 'boolean') delete item.carrierWake;
     }
 
     this.registrationSettled?.();
@@ -241,7 +281,10 @@ export class OwnedFamiliars implements FamiliarOwner {
 
   get running(): boolean {
     return [...this.owned.values()].some(
-      (owned) => !owned.closed && !owned.registrationFailed && running(owned),
+      (owned) =>
+        !owned.closed &&
+        (owned.tool === undefined || owned.receiptAccepted !== false) &&
+        running(owned),
     );
   }
 
@@ -335,9 +378,24 @@ export class OwnedFamiliars implements FamiliarOwner {
     };
 
     run.owner = {
-      carrierRegistered: () => {
-        if (tool !== undefined) owned.wakeOnReply = !!this.canInterrupt?.();
+      carrierRegistered: (confirmedTool) => {
+        if (confirmedTool !== undefined) owned.tool = confirmedTool;
+
+        if (owned.tool === undefined || owned.closed || !running(owned)) return;
+
+        const eligible = !!this.canInterrupt?.();
+
+        if (owned.receiptAccepted === undefined) owned.carrierWake = eligible;
+        else if (
+          owned.receiptAccepted &&
+          eligible &&
+          confirmedTool !== undefined
+        ) {
+          owned.carrierWake = ++this.unblockedCarriers;
+          this.registrationSettled?.();
+        }
       },
+      awaitingFailedExit: () => this.awaitingFailedExit(owned),
       get released() {
         return !!owned.released;
       },
@@ -365,7 +423,17 @@ export class OwnedFamiliars implements FamiliarOwner {
       });
   }
 
+  private awaitingFailedExit(owned: Owned): void {
+    if (owned.ended || owned.released === 'taken') return;
+
+    delete owned.carrierWake;
+    owned.awaitingFailedExit = true;
+  }
+
   private commandEnded(owned: Owned): void {
+    delete owned.carrierWake;
+    delete owned.awaitingFailedExit;
+
     // leaving the source session ends every command it ran
     if (owned.released === 'taken') return;
 
@@ -612,12 +680,29 @@ export class OwnedFamiliars implements FamiliarOwner {
 
     if (!record) return;
 
+    if (
+      owned?.tool !== undefined &&
+      !owned.run.planReview &&
+      event.type === 'subagent' &&
+      event.subagent.status === 'failed'
+    )
+      this.awaitingFailedExit(owned);
+
     const taken =
       event.type === 'subagent' &&
       event.subagent.status !== 'running' &&
       owned?.released === 'taken';
 
-    const row = this.publish(event, record);
+    // the constructor publishes before the run owns its row and fills its command slot
+    const publishingAdmission = this.publishingAdmission;
+    this.publishingAdmission = !owned && event.type === 'subagent';
+    let row: string | undefined;
+
+    try {
+      row = this.publish(event, record);
+    } finally {
+      this.publishingAdmission = publishingAdmission;
+    }
 
     if (
       owned &&

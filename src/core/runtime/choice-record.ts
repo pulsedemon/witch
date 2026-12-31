@@ -65,32 +65,41 @@ export class ChoiceRecord {
   }
 }
 
-export function interruptOnWork(link: SessionLink, wake: () => boolean) {
+function interruptOnWork(link: SessionLink, wake: () => boolean) {
   const { ownedFamiliars } = link;
   let admissions = ownedFamiliars.unblockedCarriers;
+  ownedFamiliars.armCarrierWakes();
 
-  return () => {
-    if (ownedFamiliars.registering) {
-      if (!link.canInterrupt()) {
+  return {
+    wake,
+    observe() {
+      if (
+        !ownedFamiliars.publishingAdmission &&
+        (ownedFamiliars.registering ||
+          ownedFamiliars.carrierWakeSince(admissions)) &&
+        !link.canInterrupt()
+      ) {
         ownedFamiliars.cancelCarrierWakes();
         admissions = ownedFamiliars.unblockedCarriers;
       }
+    },
+    ready() {
+      if (ownedFamiliars.switchWaiting) return false;
+
+      if (
+        (link.switchWork || ownedFamiliars.carrierWakeSince(admissions)) &&
+        wake()
+      )
+        return true;
+
+      admissions = ownedFamiliars.unblockedCarriers;
 
       return false;
-    }
-
-    if (
-      (link.switchWork || admissions !== ownedFamiliars.unblockedCarriers) &&
-      wake()
-    )
-      return true;
-
-    // an admission that lost eligibility cannot wake the choice on a later exit
-    admissions = ownedFamiliars.unblockedCarriers;
-
-    return false;
+    },
   };
 }
+
+export type RouteWake = ReturnType<typeof interruptOnWork>;
 
 export async function waitForWork(
   host: SwitchHost,
@@ -98,7 +107,7 @@ export async function waitForWork(
   work: (Promise<unknown> | undefined)[],
   current: () => boolean,
   ready: () => boolean,
-  interrupt?: () => boolean,
+  interrupt?: RouteWake,
 ): Promise<boolean> {
   const settled = Promise.allSettled(work);
 
@@ -106,10 +115,9 @@ export async function waitForWork(
     const eligible = Promise.withResolvers<void>();
 
     const check = () => {
-      if (current() && interrupt()) eligible.resolve();
+      if (current() && interrupt.ready()) eligible.resolve();
     };
 
-    // registration publishes the familiar before filling the command slot
     const unsubscribe = host.subscribe(() => queueMicrotask(check));
 
     try {
@@ -117,7 +125,7 @@ export async function waitForWork(
 
       if (await Promise.race([settled, eligible.promise])) break;
 
-      if (current() && interrupt()) return true;
+      if (current() && interrupt.ready()) return true;
     } finally {
       unsubscribe();
     }
@@ -144,17 +152,34 @@ export async function waitForWork(
 /** start the chosen route before another native update can invalidate it. */
 export async function routeChoice<T>(
   interrupt: (() => boolean) | undefined,
-  released: () => Promise<boolean>,
+  released: (work?: RouteWake) => Promise<boolean>,
   blocked: () => boolean,
   start: (active: boolean) => T,
+  source?: {
+    link: SessionLink;
+    subscribe: SwitchHost['subscribe'];
+    hasTask: () => boolean;
+  },
 ): Promise<T> {
-  if (interrupt?.()) return start(true);
+  const work = source && interrupt && interruptOnWork(source.link, interrupt);
+  // native updates can start and end a blocker while the release is resolving
+  const unsubscribe = work && source.subscribe(work.observe);
 
-  for (;;) {
-    if (!(await released())) throw new Refusal('Model change canceled');
-
+  try {
     if (interrupt?.()) return start(true);
 
-    if (!interrupt || !blocked()) return start(false);
+    for (;;) {
+      work?.observe();
+
+      if (!(await released(work))) throw new Refusal('Model change canceled');
+
+      const ready = work && source.hasTask() ? work.ready() : interrupt?.();
+
+      if (ready) return start(true);
+
+      if (!interrupt || !blocked()) return start(false);
+    }
+  } finally {
+    unsubscribe?.();
   }
 }

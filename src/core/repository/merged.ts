@@ -78,8 +78,7 @@ import type { PlanRemoval } from './merged-plans.js';
 import { arrived, atSwitch, resumable, resumeCheck } from './merged-switch.js';
 import type { Conversation } from '../state.js';
 import { fetchPinnedBase } from './pinned-fetch.js';
-import { readRegisteredHead } from './registered-head.js';
-import type { RegisteredHead } from './registered-head.js';
+import { readRegisteredHead, type RegisteredHead } from './registered-head.js';
 import { gitHubRepository, type PullRequest } from './pull-requests.js';
 
 export interface MergeCleanup {
@@ -127,7 +126,6 @@ export interface MergeCleanup {
   left?: 'base' | 'elsewhere';
   /** the base's commit before a cleanup off the merged branch first fast-forwarded it. */
   baseHead?: string;
-  /** why the last attempt deferred, for the watch's notice. */
   deferred?: string;
 }
 
@@ -215,7 +213,6 @@ export async function runMergeCleanup(
 
       const message = errorMessage(error).trim();
 
-      // the cleanup's and the rebuild's own sentences already say what failed
       notice(
         /^(#\d+ merged|Witch's checkout at|Another Witch)/.test(message)
           ? message
@@ -239,7 +236,6 @@ export async function runMergeCleanup(
       `Witch couldn't confirm how far merge cleanup got, so it won't resume.${left.length ? ` Left to check: ${list(left)}.` : ''}`,
     );
 
-    // settled, so the watch doesn't resume from checkpoints that may trail the checkout
     return true;
   }
 }
@@ -447,7 +443,12 @@ export async function cleanUpMerge(
       return 'retry';
     }
 
-    if (error === signal?.reason && progress.switchHead) {
+    if (
+      error === signal?.reason &&
+      (progress.switchHead ||
+        (progress.configAfterUnset !== undefined &&
+          progress.unset === undefined))
+    ) {
       const reconcile = AbortSignal.timeout(1000);
 
       // a failed reconcile must not replace the interruption
@@ -618,7 +619,6 @@ function staying(
 
   if (!upstream) return stays(`${branch} tracks no remote branch`);
 
-  // `git switch -c feat/x origin/main` makes a branch that tracks main
   if (merges !== `refs/heads/${branch}`)
     return stays(
       `${branch} tracks ${upstream} rather than its own remote branch`,
@@ -810,8 +810,7 @@ async function clean(
 
   try {
     const status = await read(git);
-    // a checkout taken elsewhere since the switch keeps its commit, and pruning against pull.head there could delete a
-    // branch its base no longer has
+    // skip a new pull or pruning pass after the checkout leaves the recorded branch or commit
     here = atSwitch(progress, base, status);
 
     progress.away = here
@@ -899,9 +898,7 @@ async function leaveBranch(
     `branch.${branch}.remote`,
   ).catch(stopped);
 
-  // a linked worktree never takes the base, which would leave the main checkout unable to switch back to it. the main
-  // checkout detaches only while the base is held, rebased or bisected in a worktree, or symbolic, and keeps that
-  // decision, so a retry after it lets go still detaches
+  // linked worktrees leave the base free for the main checkout. retries keep any detach decision.
   if (progress.detached === undefined) {
     const holder = await git(
       'for-each-ref',
@@ -1058,7 +1055,6 @@ async function leaveBranch(
         : `${base} on ${remoteName}`;
 
     progress.switchHead = target;
-    // already at the fetched upstream, so there's nothing to fast-forward
     progress.pull = { head: target, target, done: true };
   } else {
     if (await symbolicTarget(git, base).catch(stopped)) {
@@ -1168,8 +1164,7 @@ async function cleanLeft(
 
   if (changed(status)) return 'edited';
 
-  // a finished cleanup is here again for its install refresh. one interrupted in this very checkout waits for it to be
-  // back on the base, where a refresh elsewhere resumes at once
+  // an install refresh in this checkout resumes only on the base
   if (progress.result)
     return progress.install?.root !== undefined &&
       progress.install.root === progress.plans?.root &&
@@ -1264,7 +1259,6 @@ async function cleanLeft(
 
         if (await branchInOperation(common, branch).catch(stopped)) return held;
 
-        // tells this checkout, which went back onto the branch, from another worktree holding it
         line = await ownerRow(head, branch).catch(stopped);
 
         if (!line) progress.deleted = [];
@@ -1475,17 +1469,21 @@ async function reconcileCleanup(
   request: PullRequest,
   progress: MergeCleanup,
 ): Promise<void> {
-  const status = await read(git);
-  const head = await git('rev-parse', 'HEAD');
+  let head: string | undefined;
 
-  if (arrived(progress, request.base, status, head)) progress.moved = true;
+  if (progress.switchHead) {
+    const status = await read(git);
+    head = await git('rev-parse', 'HEAD');
 
-  if (!progress.moved) return;
+    if (arrived(progress, request.base, status, head)) progress.moved = true;
 
-  if (!progress.deleted && !(await branchExists(git, request.branch)))
-    progress.deleted = progress.deletionLocked ? [request.branch] : [];
+    if (!progress.moved) return;
 
-  delete progress.deletionLocked;
+    if (!progress.deleted && !(await branchExists(git, request.branch)))
+      progress.deleted = progress.deletionLocked ? [request.branch] : [];
+
+    delete progress.deletionLocked;
+  }
 
   if (
     progress.deleted &&
@@ -1493,6 +1491,8 @@ async function reconcileCleanup(
     !(await hasBranchConfig(headGit(git, request.branch), request.branch))
   )
     progress.unset = '';
+
+  if (!head) return;
 
   if (progress.pull) reconcilePull(progress.pull, head);
 

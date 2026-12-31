@@ -174,6 +174,7 @@ export const conversationRecordSchema = conversationSchema.extend({
     .object({
       id: z.string(),
       status: z.enum(['completed', 'interrupted', 'failed']),
+      row: z.string().optional(),
       continued: z.literal(true).optional(),
       // the saved images its prompt and accepted steers sent, which a handoff's continuation sends again
       images: z.array(z.string()).optional(),
@@ -286,6 +287,21 @@ export function unreadRows(
   }
 
   return rows;
+}
+
+export function lastTurnDetails(
+  items: readonly DisplayItem[],
+  row: string,
+): Pick<NonNullable<ConversationRecord['lastTurn']>, 'row' | 'images'> {
+  const start = items.findIndex(({ id }) => id === row);
+
+  if (start < 0) return {};
+
+  const images = items
+    .slice(start)
+    .flatMap((item) => (item.kind === 'user' ? (item.images ?? []) : []));
+
+  return { row, ...(images.length ? { images } : {}) };
 }
 
 export function contextStart(items: readonly DisplayItem[]): number {

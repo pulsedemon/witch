@@ -51,7 +51,7 @@ import {
 } from './queue.js';
 import { confirmed } from './runtime/balancing.js';
 import type { DeliveryHost } from './delivery-host.js';
-import type { FamiliarReport } from './report-inbox.js';
+import { fileReviewInstruction, type FamiliarReport } from './report-inbox.js';
 import type { RuntimeSwitch } from './runtime-switch.js';
 import type { SessionLink } from './session-link.js';
 import { holdsForNativeRun, type Snapshot } from './snapshot.js';
@@ -1241,14 +1241,22 @@ export class PromptDelivery {
             attemptedReport !== nextReport
           ) {
             attemptedReport = nextReport;
+            let result: TurnResult | undefined;
 
             await this.host.operate(async () => {
-              await this.turns.run(
-                'Present any completed file review findings to the user. Leave corrections and further file review to the user. Use completed familiar reports to continue the current task.',
+              result = await this.turns.run(
+                `${fileReviewInstruction} Use completed familiar reports to continue the current task.`,
                 'turn',
-                { silent: 'reports' },
+                {
+                  silent: 'reports',
+                  reportTask: this.foreground.reportTaskOpening(),
+                },
               );
             });
+
+            if (this.foreground.phasePending)
+              await this.foreground.runPhases(result);
+            else this.foreground.finish();
 
             ran = this.turns.reports.pending[0] !== nextReport;
           } else if (!queued && this.answerReady() && !tried.has(answers)) {

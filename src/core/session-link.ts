@@ -627,6 +627,9 @@ export class SessionLink {
 
     if (selection.agent !== state.conversation?.agent)
       return (
+        (!session ||
+          session.closed ||
+          !this.ownedFamiliars.awaitingCarrierExit) &&
         this.canInterrupt(this.keepsFamiliar) &&
         !agentWorking(state.phase) &&
         !state.nativeRunning
@@ -730,7 +733,6 @@ export class SessionLink {
           continue;
         }
 
-        this.switching?.closeAdmission();
         finishDrain = await this.coordination?.quiesce(!!this.switching);
 
         if (!admission()) {
@@ -746,7 +748,6 @@ export class SessionLink {
         }
 
         finishDrain?.();
-        this.switching?.openAdmission();
         drained = true;
       }
     }
@@ -1053,10 +1054,8 @@ export class SessionLink {
     /** a runtime switch is leaving the session, so Witch takes the familiars held for it. */
     handoff?: boolean;
   } = {}): Promise<void> {
-    if (!keepActivation && !quiesced && this.coordination) {
-      this.switching?.closeAdmission();
+    if (!keepActivation && !quiesced && this.coordination)
       await this.coordination.quiesce();
-    }
 
     if (handoff) this.ownedFamiliars.take();
 
@@ -1065,6 +1064,7 @@ export class SessionLink {
     const session = this.connected;
     const work = this.switching;
     work?.capture();
+    work?.beginDisconnect();
 
     // plan reviews stay while the old connection closes, since its native exit can still fail one
     const reviews = new Set(
@@ -1337,6 +1337,8 @@ export class SessionLink {
 
       if (!this.switching?.receive(event.command) && this.live(agent))
         host.output.background(event, conversation.cwd);
+    } else if (event.type === 'workflow-started') {
+      if (currentConnection && this.live(agent)) host.publish({});
     } else if (event.type === 'running') {
       const live = this.live(agent);
 
