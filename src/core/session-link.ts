@@ -730,7 +730,6 @@ export class SessionLink {
           continue;
         }
 
-        this.switching?.closeAdmission();
         finishDrain = await this.coordination?.quiesce(!!this.switching);
 
         if (!admission()) {
@@ -746,7 +745,6 @@ export class SessionLink {
         }
 
         finishDrain?.();
-        this.switching?.openAdmission();
         drained = true;
       }
     }
@@ -1053,10 +1051,8 @@ export class SessionLink {
     /** a runtime switch is leaving the session, so Witch takes the familiars held for it. */
     handoff?: boolean;
   } = {}): Promise<void> {
-    if (!keepActivation && !quiesced && this.coordination) {
-      this.switching?.closeAdmission();
+    if (!keepActivation && !quiesced && this.coordination)
       await this.coordination.quiesce();
-    }
 
     if (handoff) this.ownedFamiliars.take();
 
@@ -1065,6 +1061,7 @@ export class SessionLink {
     const session = this.connected;
     const work = this.switching;
     work?.capture();
+    work?.beginDisconnect();
 
     // plan reviews stay while the old connection closes, since its native exit can still fail one
     const reviews = new Set(
