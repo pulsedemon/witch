@@ -1155,6 +1155,99 @@ for (const replacement of [false, true])
     assert.equal(await exists(plan), replacement);
   });
 
+test('a cleanup interrupted after removing branch config keeps replacement config and plans', async ({
+  signal,
+}) => {
+  const { root, checkout, tip, plan, progress } = await switched();
+  const removed = join(root, 'config-removed');
+
+  await withGit(
+    root,
+    ['--remove-section'],
+    `
+if (args.includes('branch.feat/x')) {
+  const result = run(args);
+  if (result.status !== 0) process.exit(result.status ?? 1);
+  writeFileSync(${JSON.stringify(removed)}, '');
+  spawnSync('/bin/sleep', ['30']);
+  process.exit(0);
+}
+`,
+    () => interrupt(signal, checkout, tip, removed, progress),
+  );
+
+  assert.equal(progress.unset, '');
+  assert.equal(await exists(plan), true);
+  await git(checkout, 'config', 'branch.feat/x.merge', 'refs/heads/main');
+
+  assert.deepEqual(
+    await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+    {
+      text: '#7 merged: switched to main and deleted branch feat/x, but its config was replaced, so its config and plans stayed.',
+      cleaned: false,
+    },
+  );
+
+  assert.equal(
+    await git(checkout, 'config', 'branch.feat/x.merge'),
+    'refs/heads/main',
+  );
+
+  assert.equal(await exists(plan), true);
+});
+
+for (const replacement of [false, true])
+  test(`a cleanup interrupted between plans ${replacement ? 'keeps the remaining plan when included config changes' : 'resumes when included config survives unchanged'}`, async ({
+    signal,
+  }) => {
+    const { root, checkout, tip, plan, progress } = await switched();
+    const included = join(root, 'included');
+    const next = join(checkout, 'docs/superpowers/plans/z.md');
+    const checking = join(root, 'checking');
+    await write(included, '[branch "feat/x"]\n description = retained\n');
+    await git(checkout, 'config', '--add', 'include.path', included);
+    await write(next, 'git switch -c feat/x\n');
+
+    await withGit(
+      root,
+      ['check-ignore'],
+      `
+if (args.includes(${JSON.stringify(next)})) {
+  writeFileSync(${JSON.stringify(checking)}, '');
+  spawnSync('/bin/sleep', ['30']);
+  process.exit(0);
+}
+`,
+      () => interrupt(signal, checkout, tip, checking, progress),
+    );
+
+    assert.equal(progress.unset, '');
+    assert.equal(await exists(plan), false);
+    assert.equal(await exists(next), true);
+
+    if (replacement) await appendFile(included, ' merge = refs/heads/main\n');
+
+    assert.deepEqual(
+      await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+      replacement
+        ? {
+            text: '#7 merged: switched to main and deleted branch feat/x; removed plan x.md, but its config was replaced, so its config and remaining plans stayed.',
+            cleaned: false,
+          }
+        : {
+            text: '#7 merged: switched to main and pulled, deleted branch feat/x, and plans x.md and z.md.',
+            cleaned: true,
+          },
+    );
+
+    assert.equal(await exists(next), replacement);
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/x.description'),
+      'retained',
+    );
+  });
+
 test('a resumed cleanup away from its switch finds the tracked edit a peer left before it excluded peers, with its deletion recorded', async ({
   signal,
 }) => {
