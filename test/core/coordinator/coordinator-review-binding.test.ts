@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { Workspace } from '../../../src/memory/workspace.js';
 import { createHash } from 'node:crypto';
 import {
+  mkdir,
   readdir,
   readFile,
   rename,
@@ -20,7 +22,11 @@ import * as checks from '../../../src/core/review/review-checks.js';
 import { callControl } from '../../../src/persistence/control.js';
 import type { ControlOutcome } from '../../../src/persistence/control.js';
 import { TurnGate } from '../../fixtures/agent.js';
-import { git, unitCoordinationFixture } from '../../fixtures/coordination.js';
+import {
+  coordinationFixture,
+  git,
+  unitCoordinationFixture,
+} from '../../fixtures/coordination.js';
 import { when } from '../../fixtures/coordinator.js';
 import {
   claudeRoute,
@@ -746,4 +752,236 @@ test('a credit refusal stops the review when Codex has since run out, and a serv
     h.notice('Route refused')!,
     /codex ran out of usage.*the round already used claude and opencode$/,
   );
+});
+
+async function publishAgentNote(
+  h: Awaited<ReturnType<typeof harness>>,
+  text: string,
+) {
+  const directory = join(h.f.root, 'state', 'conversations', 'outsider');
+  await mkdir(directory, { recursive: true });
+  const other = h.f.memory.workspace(directory, 'outsider');
+  await other.ensureWorktree();
+  const { project } = await other.scope(h.cwd);
+  const note = join(other.root, project, 'notes.md');
+  await mkdir(dirname(note), { recursive: true });
+  await writeFile(note, text);
+
+  await other.commit(
+    'chore(memory): save codex notes\n\nconversation: outsider\nturn: ' +
+      (await other.revision()),
+  );
+
+  assert.equal(await other.publish(), 'published');
+}
+
+test('a review requested before a memory conflict runs through continuation and accepts the next prompt', async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+
+  h.f.memory.reconcile = async ([part]) => {
+    assert.equal(part?.accepted, 'Use Node 24.\n');
+    assert.equal(part?.mine, 'Check before commit.\n');
+
+    return ['Check with Node 24 before commit.'];
+  };
+
+  const [, project] = await h.coordinator.memoryDirectories();
+  const note = join(project!, 'notes.md');
+
+  await requestAndContinue(h, undefined, async () => {
+    await publishAgentNote(h, 'Use Node 24.\n');
+    await writeFile(note, 'Check before commit.\n');
+  });
+
+  assert.equal(h.rounds.length, 1);
+  assert.equal(followUps(h).length, 1);
+
+  assert.equal(
+    await readFile(note, 'utf8'),
+    'Check with Node 24 before commit.\n',
+  );
+
+  await h.coordinator.send('Next');
+  assert.equal(h.claude.inputs.at(-1)?.prompt, 'Next');
+
+  assert.ok(
+    !h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
+});
+
+test('a rejected correction merge is archived while the review settles', async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+  const [, project] = await h.coordinator.memoryDirectories();
+  const note = join(project!, 'notes.md');
+  let calls = 0;
+
+  h.f.memory.reconcile = async () => {
+    calls++;
+
+    return calls === 1 ? undefined : ['Unexpected merge.'];
+  };
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 2
+      ? resolved('line 5 is corrected')
+      : runtime === 'claude'
+        ? { findings: [{ line: 5, blocking: true }] }
+        : {};
+
+  h.corrections.push(async () => {
+    await h.setLines({ 5: 'corrected' });
+    await publishAgentNote(h, 'Accepted.\n');
+    await writeFile(note, 'Local.\n');
+  });
+
+  assert.equal(
+    await h.coordinator.review('plan.md'),
+    true,
+    h.notices().join('\n'),
+  );
+
+  assert.equal(calls, 1);
+
+  assert.ok(
+    h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
+
+  assert.equal(await readFile(note, 'utf8'), 'Accepted.\n');
+  const scope = await h.f.memory.scopePaths(h.cwd);
+
+  assert.equal(
+    await h.f.memory.read('main', join(scope.project, 'notes.md')),
+    'Accepted.\n',
+  );
+});
+
+test('memory editing archives an earlier agent conflict without reconciling it again', async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+  const { id } = h.coordinator.snapshot.conversation!;
+
+  const mine = h.f.memory.workspace(
+    join(h.f.root, 'state', 'conversations', id),
+    id,
+  );
+
+  const [, project] = await h.coordinator.memoryDirectories();
+  const note = join(project!, 'notes.md');
+  await writeFile(note, 'Local.\n');
+
+  await mine.commit(
+    `chore(memory): save claude notes\n\nconversation: ${id}\nturn: previous`,
+  );
+
+  await publishAgentNote(h, 'Accepted.\n');
+  let calls = 0;
+
+  h.f.memory.reconcile = async () => {
+    calls++;
+
+    return ['Unexpected merge.'];
+  };
+
+  const reached = new Error('editor admission reached');
+
+  vi.spyOn(Workspace.prototype, 'prepareNote').mockImplementationOnce(
+    async () => {
+      assert.equal(await readFile(note, 'utf8'), 'Accepted.\n');
+
+      throw reached;
+    },
+  );
+
+  await assert.rejects(h.coordinator.editMemory(), reached);
+  assert.equal(calls, 0);
+
+  assert.ok(
+    h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
+});
+
+test('archival refreshes to a newer accepted revision without retrying reconciliation', async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+  const [, project] = await h.coordinator.memoryDirectories();
+  const note = join(project!, 'notes.md');
+  let calls = 0;
+
+  h.f.memory.reconcile = async () => {
+    calls++;
+
+    return undefined;
+  };
+
+  h.claude.onSend = async () => {
+    await publishAgentNote(h, 'First.\n');
+    await writeFile(note, 'Local.\n');
+    const refresh = Workspace.prototype.refreshAccepted;
+
+    vi.spyOn(Workspace.prototype, 'refreshAccepted').mockImplementationOnce(
+      async function (this: Workspace) {
+        await publishAgentNote(h, 'Second.\n');
+        await refresh.call(this);
+      },
+    );
+  };
+
+  await h.coordinator.send('Work');
+  assert.equal(calls, 1);
+  assert.equal(await readFile(note, 'utf8'), 'Second.\n');
+
+  assert.ok(
+    h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
+});
+
+test('Escape cancels publication and a new turn gets a fresh reconciliation signal', async (t) => {
+  const h = await harness(t, undefined, coordinationFixture);
+  const [, project] = await h.coordinator.memoryDirectories();
+  const note = join(project!, 'notes.md');
+  const started = Promise.withResolvers<AbortSignal>();
+  const reply = Promise.withResolvers<string[]>();
+
+  h.f.memory.reconcile = async (_, signal) => {
+    started.resolve(signal);
+
+    return reply.promise;
+  };
+
+  h.claude.onSend = async () => {
+    await publishAgentNote(h, 'First.\n');
+    await writeFile(note, 'Local.\n');
+  };
+
+  const sending = h.coordinator.send('Work');
+  const signal = await started.promise;
+  const stopping = h.coordinator.interrupt();
+  reply.resolve(['Late']);
+  await Promise.all([sending, stopping]);
+  assert.equal(signal.aborted, true);
+
+  assert.ok(
+    h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
+
+  assert.equal(await readFile(note, 'utf8'), 'First.\n');
+
+  h.f.memory.reconcile = async (_, next) =>
+    next.aborted ? undefined : ['Combined.'];
+
+  h.claude.onSend = async () => {
+    await publishAgentNote(h, 'Second.\n');
+    await writeFile(note, 'New local.\n');
+  };
+
+  await h.coordinator.send('Again');
+  assert.equal(await readFile(note, 'utf8'), 'Combined.\n');
 });

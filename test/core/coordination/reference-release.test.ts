@@ -45,7 +45,7 @@ test('the CLI releases completed side work across projects while the original fo
   const sending = a.coordinator.send('continue original task');
 
   try {
-    await within(gate.entered, 5000, 'original foreground task');
+    await within(gate.entered, 'original foreground task');
     const before = await f.registry.claims();
     assert.equal((await c.claim(pr, 'Review side PR')).kind, 'conflict');
     assert.deepEqual(await f.registry.claims(), before);

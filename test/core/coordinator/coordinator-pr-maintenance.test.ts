@@ -13,7 +13,7 @@ import { withGh } from '../../fixtures/merged.js';
 import { notices } from '../../fixtures/coordinator.js';
 import { record } from '../../fixtures/feedback-reviews.js';
 import { pullRequest, repositoryRead } from '../../fixtures/repository.js';
-import { until } from '../../fixtures/within.js';
+import { onChange, until } from '../../fixtures/within.js';
 
 const parentUrl = 'https://github.com/o/r/pull/7';
 const childUrl = 'https://github.com/o/r/pull/8';
@@ -146,13 +146,13 @@ async function stack(t: TestContext) {
           }),
         });
 
-        await until(
-          'child cleanup',
+        await onChange(
+          c.subscribe,
           () =>
             notices(c).includes(
               '#8 merged: switched to feat/parent and pulled, deleted branch feat/child.',
             ),
-          500,
+          'child cleanup',
         ).catch((error: unknown) => {
           throw new Error(
             JSON.stringify({
@@ -165,7 +165,11 @@ async function stack(t: TestContext) {
           );
         });
 
-        await until('cleanup settled', () => c.snapshot.phase === 'idle');
+        await onChange(
+          c.subscribe,
+          () => c.snapshot.phase === 'idle',
+          'cleanup settled',
+        );
       },
     );
 
@@ -255,7 +259,12 @@ test('a child merge preserves the parent claim and automatically admits its late
   assert.deepEqual((await s.x.query()).ownClaim, s.claim);
 
   assert.deepEqual((await record(s.f, s.x)).conflictRepairs, [
-    { url: parentUrl, commit: s.parent().commit, base: 'main' },
+    {
+      url: parentUrl,
+      commit: s.parent().commit,
+      base: 'main',
+      left: s.parent().commit,
+    },
   ]);
 
   s.observe();

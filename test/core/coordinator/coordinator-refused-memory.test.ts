@@ -1,6 +1,7 @@
+import { onlyMemoryArchive } from '../../fixtures/coordinator-memory.js';
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import { test, vi } from 'vitest';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { Coordinator } from '../../../src/core/coordinator.js';
@@ -18,7 +19,11 @@ import {
   runInit,
   state,
 } from '../../fixtures/claude-background.js';
-import { readRecord, savedModelNotices } from '../../fixtures/coordinator.js';
+import {
+  fixture,
+  readRecord,
+  savedModelNotices,
+} from '../../fixtures/coordinator.js';
 import {
   exhaustion,
   continuation,
@@ -284,7 +289,6 @@ for (const entry of [
     codex.onSend = (prompt) => {
       atContinuation = (async () => {
         assert.equal(prompt, continuation);
-        assert.equal(coordinator.snapshot.recovery, undefined);
         const { lastTurn } = await f.record(conversation);
         assert.equal(lastTurn?.id, activity.id);
         assert.equal(lastTurn.status, 'failed');
@@ -310,9 +314,9 @@ for (const entry of [
   });
 
 for (const earlierOwned of [false, true])
-  test(`a native run that folds a Witch prompt leaves both writers' notes pending (earlier owned batch: ${earlierOwned})`, async (t) => {
+  test(`a native run that folds a Witch prompt archives both writers' notes (earlier owned batch: ${earlierOwned})`, async (t) => {
     const f = await recordedRefusal();
-    const { coordinator, codex, memory, project } = f;
+    const { coordinator, codex, memory } = f;
     let current = coordinator;
     t.onTestFinished(() => current.close());
     const emit = await f.connect();
@@ -350,36 +354,32 @@ for (const earlierOwned of [false, true])
     await writeFile(join(directory!, 'refused.md'), notes['refused.md']);
     await emit(replyStarted(input.uuid!), ...refusal(input.uuid!));
     await within(sending, 6000, 'the competing Claude refusal');
-    assert.equal(codex.inputs.length, 0);
 
-    const assertPending = async () => {
-      const recovery = current.snapshot.recovery;
-      assert.equal(recovery?.kind, 'pending');
+    assert.deepEqual(
+      codex.inputs.map(({ prompt }) => prompt),
+      [continuation],
+    );
 
-      const committed = (
-        await git(memory.root, 'ls-tree', '-r', '--name-only', 'main')
-      ).split('\n');
+    const assertArchived = async () => {
+      const workspace = current['workspace']!;
+      const archive = await onlyMemoryArchive(workspace);
+      const source = relative(workspace.root, directory!);
 
       for (const [name, bytes] of Object.entries(notes)) {
-        assert.ok(recovery.diff.includes(bytes.trimEnd()));
-        assert.ok(!committed.includes(`${project}/${name}`));
+        assert.equal(
+          await readFile(join(archive, source, name), 'utf8'),
+          bytes,
+        );
       }
 
       assert.equal(await git(memory.root, 'rev-parse', 'main'), base);
     };
 
-    await assertPending();
+    await assertArchived();
     await current.close();
     current = f.reopen();
     await current.initialize(f.cwd, { continue: true });
-    await assertPending();
-    await current.recoverMemory('accept');
-    assert.equal(current.snapshot.recovery, undefined);
-
-    await assertPublishedNotes(memory, project, base, notes, {
-      conversation: 'manual',
-      turn: 'manual',
-    });
+    await assertArchived();
   });
 
 for (const cause of [
@@ -389,7 +389,7 @@ for (const cause of [
   'unread input',
   'mixed memory',
 ] as const)
-  test(`${cause} leaves notes pending on a refused user turn`, async () => {
+  test(`${cause} archives unowned notes on a refused user turn`, async () => {
     const { coordinator, claude } = await exhaustion();
 
     try {
@@ -439,8 +439,20 @@ for (const cause of [
       });
 
       await coordinator.send('first');
-      assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
-      assert.match(coordinator.snapshot.recovery!.diff, /unowned/);
+      const workspace = coordinator['workspace']!;
+      const archive = await onlyMemoryArchive(workspace);
+
+      assert.equal(
+        await readFile(
+          join(
+            archive,
+            relative(workspace.root, options.memoryDirectories[1]!),
+            'later.md',
+          ),
+          'utf8',
+        ),
+        'unowned',
+      );
     } finally {
       await coordinator.close();
     }
@@ -470,7 +482,7 @@ test('a snapshot failure retains the refused turn as the unfinished task', async
     };
 
     await coordinator.send('remember-port');
-    assert.equal(coordinator.snapshot.recovery?.kind, 'pending');
+    await onlyMemoryArchive(coordinator['workspace']!);
     assert.match(coordinator.snapshot.error ?? '', /capture failed/);
     const last = (await record()).lastTurn!;
     assert.equal(last.status, 'failed');
@@ -488,7 +500,7 @@ const opusChoice = [
   'Model applied: claude · Opus 5.5',
 ];
 
-async function reachHandoffRecovery(
+async function performHandoffWithLateWrite(
   { coordinator, claude }: Awaited<ReturnType<typeof exhaustion>>,
   mode: HandoffMode,
 ) {
@@ -527,70 +539,30 @@ async function reachHandoffRecovery(
   }
 
   await until(
-    'late memory recovery',
-    () => coordinator.snapshot.phase === 'recovery',
+    'runtime switch after archival',
+    () =>
+      coordinator.snapshot.conversation?.agent === 'codex' &&
+      coordinator.snapshot.phase === 'idle',
   );
 }
 
 for (const mode of ['manual', 'foreground', 'background'] as const) {
-  test(`a ${mode} handoff releases new input when a failed recovery settles idle`, async (t) => {
-    const f = await exhaustion();
-    const { coordinator, claude, codex, hook } = f;
-    t.onTestFinished(() => coordinator.close());
-    await reachHandoffRecovery(f, mode);
-    const failure = new Error('Git cleanup failed after removing the note');
-
-    hook.current = async (args, run) => {
-      if (args[0] !== 'clean') return run();
-
-      hook.current = passThrough;
-      await run();
-
-      throw failure;
-    };
-
-    await assert.rejects(
-      coordinator.recoverMemory('discard'),
-      (error) => error === failure,
-    );
-
-    assert.equal(coordinator.snapshot.phase, 'idle');
-    assert.equal(coordinator.snapshot.recovery, undefined);
-    await coordinator.send('next prompt');
-    assert.equal(claude.inputs.at(-1)?.prompt, 'next prompt');
-    assert.equal(codex.inputs.length, 0);
-    const { id } = coordinator.snapshot.conversation!;
-    await coordinator.close();
-
-    assert.deepEqual(
-      await savedModelNotices(f.store, id),
-      mode === 'manual'
-        ? [
-            ...opusChoice,
-            'Model choice: codex · gpt-6.1-astra',
-            'Model choice canceled: memory recovery failed: Git cleanup failed after removing the note',
-          ]
-        : opusChoice,
-    );
-  });
-
-  test(`a ${mode} handoff held by a source-disconnect write resumes its destination`, async () => {
+  test(`a ${mode} handoff archives a source-disconnect write and resumes its destination`, async () => {
     const f = await exhaustion();
     const { coordinator, claude, codex } = f;
 
     try {
-      await reachHandoffRecovery(f, mode);
-      assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
-      assert.equal(codex.inputs.length, 0);
-      await coordinator.send('Queued during recovery');
-      await coordinator.recoverMemory('accept');
+      await performHandoffWithLateWrite(f, mode);
+      await onlyMemoryArchive(coordinator['workspace']!);
+      assert.equal(coordinator.snapshot.conversation!.agent, 'codex');
+      await coordinator.send('After archival');
 
       await until(
         'resumed switch',
         () =>
           coordinator.snapshot.phase === 'idle' &&
           coordinator.snapshot.conversation!.agent === 'codex' &&
-          codex.inputs.at(-1)?.prompt === 'Queued during recovery',
+          codex.inputs.at(-1)?.prompt === 'After archival',
       );
 
       assert.equal(
@@ -601,16 +573,14 @@ for (const mode of ['manual', 'foreground', 'background'] as const) {
       );
 
       assert.ok(
-        !claude.inputs.some(
-          (input) => input.prompt === 'Queued during recovery',
-        ),
+        !claude.inputs.some((input) => input.prompt === 'After archival'),
       );
 
       assert.deepEqual(
         codex.inputs.map((input) => input.prompt),
         mode === 'manual'
-          ? ['Queued during recovery']
-          : [continuation, 'Queued during recovery'],
+          ? ['After archival']
+          : [continuation, 'After archival'],
       );
 
       if (mode !== 'background') {
@@ -627,7 +597,6 @@ for (const mode of ['manual', 'foreground', 'background'] as const) {
       const { id } = coordinator.snapshot.conversation!;
       await coordinator.close();
 
-      // the retry after recovery continues the same choice
       assert.deepEqual(
         await savedModelNotices(f.store, id),
         mode === 'manual'
@@ -643,71 +612,6 @@ for (const mode of ['manual', 'foreground', 'background'] as const) {
     }
   });
 }
-
-test('a held manual switch whose retry never reaches its handoff saves why it was canceled', async () => {
-  const f = await exhaustion();
-  const { coordinator } = f;
-
-  try {
-    await reachHandoffRecovery(f, 'manual');
-
-    vi.spyOn(coordinator, 'selectModel').mockRejectedValueOnce(
-      new Error('retry refused'),
-    );
-
-    await assert.rejects(coordinator.recoverMemory('accept'), /retry refused/);
-    const { id } = coordinator.snapshot.conversation!;
-    await coordinator.close();
-
-    assert.deepEqual(await savedModelNotices(f.store, id), [
-      ...opusChoice,
-      'Model choice: codex · gpt-6.1-astra',
-      'Model choice canceled: the retry after memory recovery did not run',
-    ]);
-  } finally {
-    vi.restoreAllMocks();
-    await coordinator.close();
-  }
-});
-
-test('a held manual switch replaced by another choice saves its cancellation', async () => {
-  const f = await exhaustion();
-  const { coordinator, codex } = f;
-
-  try {
-    await reachHandoffRecovery(f, 'manual');
-    const select = coordinator.selectModel.bind(coordinator);
-
-    // the retry carries a different choice, as a new switch would
-    vi.spyOn(coordinator, 'selectModel').mockImplementationOnce(() =>
-      select({ agent: 'codex', id: 'gpt-6-astra' }),
-    );
-
-    await coordinator.recoverMemory('accept');
-
-    await until(
-      'replacing switch',
-      () =>
-        coordinator.snapshot.phase === 'idle' &&
-        coordinator.snapshot.conversation!.agent === 'codex',
-    );
-
-    assert.equal(codex.sessions.length, 1);
-    const { id } = coordinator.snapshot.conversation!;
-    await coordinator.close();
-
-    assert.deepEqual(await savedModelNotices(f.store, id), [
-      ...opusChoice,
-      'Model choice: codex · gpt-6.1-astra',
-      'Model choice: codex · gpt-6-astra',
-      'Model choice canceled: replaced by another switch',
-      'Model applied: codex · gpt-6-astra',
-    ]);
-  } finally {
-    vi.restoreAllMocks();
-    await coordinator.close();
-  }
-});
 
 for (const dirty of [true, false])
   test(`Escape during the post-disconnect memory read cancels destination launch (dirty: ${dirty})`, async () => {
@@ -746,10 +650,7 @@ for (const dirty of [true, false])
 
       await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
 
-      if (dirty) {
-        assert.equal(coordinator.snapshot.phase, 'recovery');
-        await coordinator.recoverMemory('accept');
-      }
+      if (dirty) await onlyMemoryArchive(coordinator['workspace']!);
 
       assert.equal(stopped, true);
       assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
@@ -768,7 +669,7 @@ for (const dirty of [true, false])
     }
   });
 
-test('a file-review handoff keeps its continuation through a late memory decision', async (t) => {
+test('a file-review handoff keeps its continuation after archiving late memory', async (t) => {
   const h = await harness(t, undefined, coordinationFixture);
   const held = Promise.withResolvers<void>();
   h.state.hold = held.promise;
@@ -789,14 +690,8 @@ test('a file-review handoff keeps its continuation through a late memory decisio
       id: 'codex-model',
     });
 
-    await until(
-      'held review switch',
-      () => h.coordinator.snapshot.phase === 'recovery',
-    );
-
-    assert.equal(h.codex.inputs.length, 0);
-    await h.coordinator.recoverMemory('accept');
     await switching;
+    await onlyMemoryArchive(h.coordinator['workspace']!);
     assert.equal(h.coordinator.snapshot.conversation?.agent, 'codex');
     assert.equal(h.codex.inputs.length, 1);
     assert.match(h.codex.inputs[0]!.prompt, /Do not restart the review loop/);
@@ -808,9 +703,52 @@ test('a file-review handoff keeps its continuation through a late memory decisio
   const { id } = h.coordinator.snapshot.conversation!;
   await h.coordinator.close();
 
-  // the review handoff interrupts, and its retry after recovery continues the same choice
   assert.deepEqual(await savedModelNotices(h.f.store, id), [
     'Model choice: codex · codex-model, interrupts the current work',
     'Model applied: codex · codex-model',
   ]);
+});
+
+test('a /model switch archives notes from a failed summary and activates with transcript context', async () => {
+  const { coordinator, a, b } = await fixture();
+  await coordinator.send('Start the migration');
+
+  try {
+    const { session, options } = a.sessions.at(-1)!;
+    const send = session.send.bind(session);
+
+    vi.spyOn(session, 'send').mockImplementation(async (prompt, ...rest) => {
+      if (!prompt.includes('handoff summary')) return send(prompt, ...rest);
+
+      await writeFile(
+        join(options.memoryDirectories[1]!, 'notes.md'),
+        'half written',
+      );
+
+      return { status: 'failed', text: '', error: 'Overloaded' };
+    });
+
+    await coordinator.selectModel({ agent: 'b', id: 'b-model' });
+    assert.equal(coordinator.snapshot.conversation!.agent, 'b');
+
+    assert.ok(
+      coordinator.snapshot.items.some(({ text }) =>
+        text.includes('Using accepted memory.'),
+      ),
+    );
+
+    assert.equal(b.sessions.length, 1);
+    await coordinator.send('Next');
+
+    assert.deepEqual(
+      b.inputs.map(({ prompt }) => prompt),
+      ['Next'],
+    );
+
+    assert.match(b.inputs[0]!.context!, /could not summarize/);
+    assert.doesNotMatch(b.inputs[0]!.context!, /half written/);
+  } finally {
+    vi.restoreAllMocks();
+    await coordinator.close();
+  }
 });

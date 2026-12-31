@@ -4,7 +4,6 @@ import type { TurnResult } from '../../agents/types.js';
 import { quote } from '../../shell.js';
 import {
   claimReference,
-  outgoingPatchBytes,
   type ReviewCarried,
 } from '../coordination/coordination-state.js';
 import type { SessionCoordination } from '../coordination/coordination.js';
@@ -18,11 +17,11 @@ import {
   type PullRequestBinding,
 } from './review-ownership.js';
 import type { ConversationRecord } from '../state.js';
+import type { TurnOptions } from '../turn-options.js';
 import { FollowedReview } from '../review/followed-review.js';
 import { branchPrefix } from '../review/request-binding.js';
-import { openingCheckout, preparedBase } from './repair-checkout.js';
-import { repairDiff, repairHistory } from '../review/expanded-review.js';
-import { branchStop, reconstructMerge, repairCause } from '../review/review.js';
+import { checkoutHead, preparedBase } from './repair-checkout.js';
+import { branchStop } from '../review/review.js';
 
 function conflictNotice(conflict: Conflict): string {
   const { number, url, commit, base } = conflict.pullRequest;
@@ -46,6 +45,8 @@ export function blockedContext({ url }: PullRequest): string {
  */
 export interface Repair extends PullRequestBinding {
   prepared?: string;
+  /** the attempt's last turn left the checkout at `prepared`, so its commits beyond one base merge are its own. */
+  left?: true;
   baseTip?: string;
   failed?: NonNullable<PullRequest['failed']>;
   blocked?: true;
@@ -58,7 +59,7 @@ export interface Repair extends PullRequestBinding {
 export interface ConflictReview {
   published: string;
   head: string;
-  context?: string;
+  digest: string;
   push?: {
     /** the pull request's branch, which the request's checkout must be on. */
     ref: string;
@@ -105,31 +106,10 @@ const verifyRepairHistory =
   'After the checks pass, verify that the outgoing history for the exact tip contains only this repair and its base merges.';
 
 const conflictSteps = (pullRequest: MergeTarget, prepared?: string) =>
-  `${foregroundReview} ${fetchBase(pullRequest)} ${prepared ? 'Reconcile the prior repair and its findings. Stop on unrelated changes or a decision requiring approval. Skip the merge if the checkout already contains the fetched commit. Otherwise follow the merge instructions.' : ''} ${mergeBase(pullRequest.base)} Resolve each conflict so both sides' changes survive. Stop on one that needs a product decision. ${mergeChecks} ${verifyRepairHistory} ${prepared ? 'Obtain fresh review coverage for all existing and new resolutions on the final tip.' : 'Review any new resolutions under the push review rule.'} Stop if verification fails. Repeat for every new tip. ${pushRepair(pullRequest, 'verified tip')}`;
+  `${foregroundReview} ${fetchBase(pullRequest)} ${prepared ? 'Reconcile the prior repair and its findings. Stop on unrelated changes or a decision requiring approval. Skip the merge if the checkout already contains the fetched commit. Otherwise follow the merge instructions.' : ''} ${mergeBase(pullRequest.base)} Resolve each conflict so both sides' changes survive. Stop on one that needs a product decision. ${mergeChecks} ${verifyRepairHistory} Apply the merge section of the push review rule. Stop if verification fails. Repeat checks for every new tip. ${pushRepair(pullRequest, 'verified tip')}`;
 
-export const checkMergeCoverage = `For an automatic check repair whose first outgoing commit merges the base without other edits, /review can cover that merge's differing intermediate version of a regular UTF-8 target. Use the screened --repair-context you will supply. ${reconstructMerge} Verify the result matches the merge blob byte for byte. If those comparisons are missing or the match fails, use the exact-change spell for the whole push instead of /review. All other differing intermediate versions and Git mode changes still require the spell.`;
-
-/** how a requester builds `--repair-context` for the commits after `published`. */
-export function comparisonSteps(published: string) {
-  const git =
-    'GIT_GRAFT_FILE=/dev/null GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL= git --no-replace-objects';
-
-  return [
-    `Build a separate --repair-context <file> in scratch from the checkout root. Use ${git} ${repairHistory.join(' ')} ${published}..<screened-head> -- to read commits in order with their parents. Start with an empty file. Process one commit at a time. Append first-parent from its first parent to the commit, skipping this only for the first outgoing commit when you supply --outgoing. For a merge, immediately append merged-base from its second parent to that merge before processing the next commit. If the last commit is not a merge, finish with latest-base from the last merge's second parent to the screened head.`,
-    `For each comparison append printf '%s %s %s\\n' <role> <from> <to> >> <file> followed by ${git} diff ${repairDiff.join(' ')} <from> <to> -- >> <file> using full IDs. Read the whole file. Omit --repair-context if incomplete, over ${outgoingPatchBytes / 1024} KiB, invalid UTF-8 or containing NUL or any secret. Screen it independently of --outgoing. Never submit partial comparisons.`,
-  ].join(' ');
-}
-
-function conflictReviewInstructions(published: string) {
-  return [
-    'Keep the merge and later corrections in distinct commits. Apply the push rule for intermediate versions and modes. Before each review screen all targets and the entire intended commit for secrets, even without a patch. If either holds a secret, stop without requesting review or pushing.',
-    `Pass --repair-head <full screened commit ID> to --review. Keep ${published} as the published head for --outgoing and the destination check. ${comparisonSteps(published)}`,
-    `Apply this rule to both /review and any exact-change spell review. Give the spell the available screened evidence. ${repairCause}`,
-    'Check suspected inheritance against current local history before acting, including at a blocker stop. Recheck prior inheritance declines even when they cite a tracking issue. If you cannot safely support a decline, leave the finding blocking. Withheld evidence does not authorize a spell fallback. Report inherited defects and non-blocking verification findings separately in your reply. Do not edit them in this repair. Follow the issue rules for verified bugs. Fix actual repair blockers even when the cause is outside the original targets. Include every edited file in any new review.',
-    'Screen the entire --declined file independently for secrets before passing it to --review. Send only screened summaries of the findings and reasons. Omit unsafe details and leave a finding blocking if no safe summary supports the decline.',
-    "If Witch explicitly ends the review loop and its stated exception covers the entire push, follow that instruction without another review. Otherwise, push only the exact reviewed repair: after committing any later edits, request fresh review of the whole repair and push none of it until the whole repair satisfies the push review rule. For a settled Witch review, verify the staged commit in Witch's continuation instruction against all paths outside the targets and the reviewed digests against every target under the push rule. If Witch's continuation instruction says staging failed and the push rule requires an exact-change spell instead, verify the exact outgoing commit and its contents against what that spell reviewed. Never use a final correction digest exception for a repair whose first outgoing commit merges the base.",
-  ].join(' ');
-}
+const conflictReviewInstructions = (published: string) =>
+  `Use the merge section of the push review rule with published head ${published}. Leave interactions caused solely by combining untouched branches to project checks. A failed check stops publication.`;
 
 /** the base can advance during review, so the continuation needs the same merge guards as the first turn. */
 function checkSteps(pullRequest: MergeTarget, initial: boolean) {
@@ -156,9 +136,7 @@ function checkSteps(pullRequest: MergeTarget, initial: boolean) {
     'For a tip without a base merge, follow the ordinary push review rule and push without force, as a fast-forward only. When the review used --outgoing, guard that fast-forward with the --force-with-lease that rule requires.',
     'For a tip containing a base merge, use these push safeguards even when no review is required. Complete any required review before pushing.',
     pushRepair(pullRequest, 'verified tip'),
-    `If review is required, choose its mode by the first outgoing commit. If it does not merge ${base}, request ordinary review without --repair-head. The push review rule governs that review in full, its final correction digest exception included. If it merges ${base}, review every file the repair edits, including files edited during any base merge, under the following repair instructions, which bind only a repair that starts with that merge.`,
-    checkMergeCoverage,
-    conflictReviewInstructions(commit),
+    `If review is required and the first outgoing commit does not merge ${base}, use ordinary review without --repair-head, including its final correction digest exception. If that commit merges ${base}, follow these instructions. ${conflictReviewInstructions(commit)}`,
   ].join(' ');
 }
 
@@ -168,11 +146,13 @@ export function repairInstruction(repair: Repair): string {
   if (repair.blocked) return blockedRepairInstruction(repair);
 
   const { url, commit, base } = repair.pullRequest;
-  const { baseTip, prepared } = repair;
+  const { baseTip, prepared, left } = repair;
 
-  const checkout = prepared
-    ? `the clean local branch at prepared merge ${prepared} whose parents are the published head ${commit} and a commit on the first-parent history of ${base}`
-    : `the local branch at ${commit}`;
+  const checkout = !prepared
+    ? `the local branch at ${commit}`
+    : left
+      ? `the clean local branch at ${prepared}, where the earlier repair's last turn left it: commits on the published head ${commit}, the oldest of them and every later merge a merge of a commit on the first-parent history of ${base}`
+      : `the clean local branch at prepared merge ${prepared} whose parents are the published head ${commit} and a commit on the first-parent history of ${base}`;
 
   return `Witch started this turn to repair the merge conflict on your existing task's pull request ${url}: head ${commit} conflicts with ${base}${baseTip ? `, whose tip was ${baseTip}` : ''}. This is not a new user request. First run gh pr view ${url} --json state,headRefOid,baseRefName,mergeable. Stop on any failed read, a pull request no longer open at head ${commit} into ${base}, or MERGEABLE. For UNKNOWN, recheck in the foreground every 10 seconds for up to one minute. Proceed only on CONFLICTING with ${checkout}. Otherwise report the blocker and stop without merging. ${untouched} ${conflictSteps(repair.pullRequest, prepared)} ${boundaries} When the repair can't finish, keep the merge and its resolution in the checkout unpushed and report the specific blocker. Report the merge commit and check results. ${conflictReviewInstructions(commit)}`;
 }
@@ -208,7 +188,11 @@ function blockedRepairInstruction({ pullRequest }: Repair): string {
  * the repair's turn after its requested /review: it pushes the change already prepared in place of the initial head
  * guard. `limit` is true when Witch's own instruction, which precedes this text, ends the review loop.
  */
-export function repairContinuation(repair: Repair, limit = false): string {
+export function repairContinuation(
+  repair: Repair,
+  limit = false,
+  mergeReview = false,
+): string {
   const { url, commit, base } = repair.pullRequest;
   const merge = !repair.failed;
   const conflict = merge && !repair.blocked;
@@ -225,9 +209,12 @@ export function repairContinuation(repair: Repair, limit = false): string {
     ? ''
     : " When the review stopped on blockers and Witch's instruction above doesn't end the review loop, that outcome authorizes no push: fix or decline each outstanding blocker, commit any fixes and apply the push review rule to the resulting change. End this turn once Witch admits a /review that rule calls for, and where the rule sends the change to a spell review of the exact outgoing change, push only after that review.";
 
-  const outcome = limit
-    ? "Witch's instruction above ends the review loop for this repair, within the scope it states."
-    : `When the outcome is ${repair.blocked ? 'a refused or incomplete review' : "a refused review, or one left incomplete by anything but its blockers or a correction turn's usage refusal that Witch's instruction above continues"}, report it and leave the repair unpushed, unless Witch's instruction above offers an exact-change spell review under the push review rule's staging exception. When a settled review's last round no longer matches what the repair would push, apply the push review rule to the updated outgoing change, and end this turn once Witch admits a /review that rule calls for.${again}`;
+  const outcome =
+    mergeReview || conflict
+      ? 'Apply the merge section of the push review rule and the result above. Only proceed with the following steps where that result allows it.'
+      : limit
+        ? "Witch's instruction above ends the review loop for this repair, within the scope it states."
+        : `When the outcome is ${repair.blocked ? 'a refused or incomplete review' : "a refused review, or one left incomplete by anything but its blockers or a correction turn's usage refusal that Witch's instruction above continues"}, report it and leave the repair unpushed, unless Witch's instruction above ${repair.blocked ? '' : 'continues a required plan-review refusal or '}offers an exact-change spell review under the push review rule's staging exception. When a settled review's last round no longer matches what the repair would push, apply the push review rule to the updated outgoing change, and end this turn once Witch admits a /review that rule calls for.${again}`;
 
   return `Witch started this turn to finish ${work}, after the /review it requested. This is not a new user request. First run gh pr view ${url} --json state,headRefOid,baseRefName. Require a successful read and stop if the pull request is no longer open, its head commit is no longer ${commit} or its base branch is no longer ${base}. Push only the repair: when an outgoing commit isn't part of it, such as one a queued prompt added, stop and leave the branch unpushed. Follow the push review rule's scope and exemptions${conflict ? ', reviewing the files whose conflicts the repair resolved and every other file the repair edited' : ''}. ${outcome} Leave uncommitted changes not made by the repair untouched. ${steps} ${boundaries} When the repair can't finish, keep its change in the checkout unpushed and report the specific blocker. Report the ${merge ? 'merge commit' : 'commit, issue or rerun that settles each check'} and the check results.${conflict ? ` ${conflictReviewInstructions(commit)}` : ''}`;
 }
@@ -277,17 +264,26 @@ export function completeConflictRepair(
   const { url, commit, base } = pullRequest;
   const key = conflictKey(pullRequest);
 
+  const attempts = record.conflictRepairs?.filter(
+    (entry) => conflictKey(entry) === key,
+  );
+
   const resumed =
-    prepared !== undefined ||
-    record.conflictRepairs?.some(
-      (entry) => conflictKey(entry) === key && entry.resumed,
-    );
+    prepared !== undefined || attempts?.some((entry) => entry.resumed);
+
+  const left = attempts?.at(-1)?.left;
 
   record.conflictRepairs = [
     ...(record.conflictRepairs ?? []).filter(
       (entry) => conflictKey(entry) !== key,
     ),
-    { url, commit, base, ...(resumed ? { resumed: true } : {}) },
+    {
+      url,
+      commit,
+      base,
+      ...(resumed ? { resumed: true } : {}),
+      ...(left ? { left } : {}),
+    },
   ];
 }
 
@@ -342,10 +338,6 @@ type LiveReads = Pick<
   'readPullRequestByUrl' | 'onBase' | 'refreshPullRequest'
 >;
 
-/** where the push review rule sends a base-merge request Witch can't confirm. */
-const otherPush =
-  'Apply the rest of the push review rule to this push as for any other.';
-
 interface RepairHost {
   record(): ConversationRecord | undefined;
 
@@ -367,6 +359,8 @@ interface RepairHost {
     refused: (error: string, moved?: boolean) => void,
     checkCheckout?: () => Promise<string | undefined>,
     repairAttempt?: string,
+    /** runs once the turn's input was delivered, before its cleanup. */
+    left?: () => Promise<void>,
   ): Promise<TurnResult | undefined>;
 
   /** keeps context for conversation `id`'s next user-started turn. */
@@ -422,9 +416,13 @@ export class PullRequestRepair {
   async captureOpening(record: ConversationRecord): Promise<void> {
     if (!record.conflictRepairs?.length) return;
 
-    const opening = await openingCheckout(record.cwd, this.closing.signal);
+    const opening = await checkoutHead(record.cwd, this.closing.signal);
 
-    if (opening) this.opening.set(record, opening);
+    if (opening?.branch)
+      this.opening.set(record, {
+        branch: opening.branch,
+        commit: opening.commit,
+      });
   }
 
   observe(repository: Repository | undefined): void {
@@ -519,6 +517,8 @@ export class PullRequestRepair {
       (item) => conflictKey(item) === key,
     );
 
+    const left = receipts?.at(-1)?.left === prepared;
+
     if (
       current.mergeable !== 'CONFLICTING' ||
       !conflict ||
@@ -526,15 +526,16 @@ export class PullRequestRepair {
       repository.pullRequestProject !== project ||
       !prepared ||
       prepared === current.commit ||
-      prepared !== opening?.commit ||
-      current.branch !== opening.branch ||
+      (!left &&
+        (prepared !== opening?.commit ||
+          current.branch !== opening.branch ||
+          this.started.get(record)?.has(key))) ||
       repository.staged ||
       repository.modified ||
       repository.untracked ||
       repository.conflicts ||
       !receipts?.length ||
       receipts.some((item) => item.resumed) ||
-      this.started.get(record)?.has(key) ||
       this.declined.has(id) ||
       this.declined.has(key) ||
       coordination.snapshot.error ||
@@ -542,12 +543,12 @@ export class PullRequestRepair {
     )
       return;
 
+    // a live claim proves ownership as it does for the first attempt; only restoring a claim needs the opened record
     if (claim) {
       if (
         claim.owner.project !== project ||
-        !coordination.work
-          .opened(claim)
-          .some((url) => claimReference(url, project) === reference)
+        claim.suggestion ||
+        !claim.references.includes(reference)
       )
         return;
     } else if (
@@ -561,6 +562,7 @@ export class PullRequestRepair {
       claim: claim?.id ?? '',
       pullRequest: current,
       prepared,
+      ...(left ? { left: true as const } : {}),
       baseTip: conflict.baseTip,
     };
 
@@ -570,7 +572,7 @@ export class PullRequestRepair {
   /**
    * a conflict goes first, then failed checks, then a blocked merge. the latest read must still conflict at the recorded
    * head, so a conflict kept through an `UNKNOWN` read isn't repaired. a checkout off that head after an attempt that is
-   * no longer running or under review gets a stall notice unless a reopened repair qualifies for recovery.
+   * no longer running or under review gets a stall notice unless a saved repair qualifies for recovery.
    */
   private candidate() {
     const recovery = this.recovery();
@@ -887,6 +889,7 @@ export class PullRequestRepair {
             }
           : undefined,
         repairAttempt,
+        receipt && (() => this.leave(record, repair)),
       );
     } finally {
       this.executing = undefined;
@@ -964,37 +967,39 @@ export class PullRequestRepair {
 
   /** `feedback` when a review-feedback batch is asking, which reviews its push with `--expanded-base`. */
   conflictReview(
-    { repairHead, repairContext }: ReviewCarried,
+    { repairHead, repairDigest, outgoingPatch, expandedBase }: ReviewCarried,
     feedback: boolean,
   ): ConflictReview | undefined {
     const repair = this.executing ?? this.review.active;
 
-    if (!repair || repair.blocked) {
-      if (repairHead === undefined && repairContext === undefined) return;
-
-      const push = repair || feedback ? undefined : this.pushReview();
-
-      if (!push || !repairHead || repairContext === undefined)
-        throw new Error(
-          'Only a conflict or check repair, or a base-merge push outside review-feedback and blocked-merge turns, can supply --repair-head or --repair-context. The push must pass both, include --outgoing unless too large, and go to the checked-out branch of an open pull request you claim that Witch has read.',
-        );
-
-      return { ...push, head: repairHead, context: repairContext };
-    }
-
-    if (!repairHead) {
-      if (repair.failed) return;
+    if (repairHead === undefined && repairDigest === undefined) {
+      if (!repair || repair.blocked || repair.failed) return;
 
       throw new Error(
-        'A conflict repair requires --repair-head with the screened commit ID.',
+        'A conflict repair requires --repair-head and --repair-digest.',
       );
     }
 
-    return {
-      published: repair.pullRequest.commit,
-      head: repairHead,
-      context: repairContext,
-    };
+    if (
+      !repairHead ||
+      !repairDigest ||
+      outgoingPatch !== undefined ||
+      expandedBase !== undefined
+    )
+      throw new Error(
+        'Supply --repair-head and --repair-digest together without --outgoing or --expanded-base.',
+      );
+
+    const bound = repair
+      ? !repair.blocked && { published: repair.pullRequest.commit }
+      : this.pushReview();
+
+    if (!bound || feedback)
+      throw new Error(
+        'Only a conflict or check repair, or a base-merge push to the checked-out branch of an open pull request you claim that Witch has read, can supply --repair-head and --repair-digest.',
+      );
+
+    return { ...bound, head: repairHead, digest: repairDigest };
   }
 
   /** binds a push outside a repair to the pull request as last read, which `confirm` checks on GitHub. */
@@ -1023,16 +1028,16 @@ export class PullRequestRepair {
               // a later base-merge request binds to the watch's read, which otherwise waits out its 90-second interval
               live.refreshPullRequest();
 
-              return `GitHub no longer shows ${url} open at head ${commit} from ${branch} into ${base}. ${otherPush}`;
+              return `GitHub no longer shows ${url} open at head ${commit} from ${branch} into ${base}.`;
             }
 
             // a retarget after that read is not seen
             if (!(await live.onBase(read, merged, signal)))
-              return `GitHub does not have ${merged} on the first-parent history of ${base}, so the push does not merge a revision of its base. ${otherPush}`;
+              return `GitHub does not have ${merged} on the first-parent history of ${base}, so the push does not merge a revision of its base.`;
           } catch (error) {
             if (signal.aborted) throw error;
 
-            return `Witch could not confirm ${url} on GitHub. ${otherPush} The read failed: ${errorMessage(error)}`;
+            return `Witch could not confirm ${url} on GitHub. The read failed: ${errorMessage(error)}`;
           }
         },
       },
@@ -1070,6 +1075,56 @@ export class PullRequestRepair {
 
   reviewEnded(): void {
     this.review.end();
+  }
+
+  /**
+   * saves the commit a conflict repair's turn left checked out on the pull request's branch, which recovery requires
+   * unchanged. `from` is the commit a review continuation dispatched at, which must be the saved one, since a queued prompt
+   * can commit before it.
+   */
+  private async leave(
+    record: ConversationRecord,
+    repair: Repair,
+    from?: string,
+  ) {
+    const key = conflictKey(repair.pullRequest);
+
+    const latest = record.conflictRepairs?.findLast(
+      (entry) => conflictKey(entry) === key,
+    );
+
+    if (from !== undefined && latest?.left !== from) return;
+
+    // close aborts the shared signal before the turn it stops ends
+    const left = await checkoutHead(record.cwd, AbortSignal.timeout(5000));
+
+    if (latest && left?.branch === repair.pullRequest.branch)
+      latest.left = left.commit;
+  }
+
+  /** the options that let a conflict repair's review continuation advance the commit its turn left. */
+  continuing(
+    repair: Repair,
+  ): Pick<TurnOptions, 'checkRepairCheckout' | 'afterDelivery'> | undefined {
+    const record = this.host.record();
+
+    if (!record || repair.failed || repair.blocked) return;
+
+    let dispatched: Awaited<ReturnType<typeof checkoutHead>>;
+
+    return {
+      checkRepairCheckout: async () => {
+        dispatched = await checkoutHead(record.cwd, AbortSignal.timeout(5000));
+
+        // a failed read can't confirm a switch, and the turn it would stop reports an unreadable checkout itself
+        return dispatched && dispatched.branch !== repair.pullRequest.branch
+          ? `the checkout left ${repair.pullRequest.branch}.`
+          : undefined;
+      },
+      afterDelivery: async () => {
+        if (dispatched) await this.leave(record, repair, dispatched.commit);
+      },
+    };
   }
 
   reviewDropped(): void {

@@ -19,6 +19,7 @@ import { ps } from '../../src/persistence/process.js';
 import { scratch } from '../fixtures/scratch.js';
 import { gone, hostLossBound, standInHost } from '../fixtures/stand-in-host.js';
 import { exists, within, written } from '../fixtures/within.js';
+import { testWait } from '../fixtures/probe-clock.js';
 import {
   fixture,
   localModel,
@@ -101,6 +102,13 @@ test('an opencode familiar runs its prompt on a read-only agent at the routed mo
     activity: 'read  ./notes.txt',
     report: 'The probe word is ember.',
   });
+});
+
+test('the opencode server inherits WITCH_FAMILIAR_RUN from its wrapper', async () => {
+  const run = randomUUID();
+  const f = await fixture({ env: { WITCH_FAMILIAR_RUN: run } });
+  assert.equal(await f.closed, 0, f.output());
+  assert.equal((await f.launch()).env.WITCH_FAMILIAR_RUN, run);
 });
 
 test('a local familiar uses the model defaults without a key or effort', async () => {
@@ -702,8 +710,8 @@ test.for([
       },
     });
 
-    // measure the response to EOF without charging wrapper startup against it
     const ended = join(f.work, 'event-stream-ended');
+    const closed = f.closed.then((code) => ({ code, at: Date.now() }));
 
     await written(
       ended,
@@ -711,11 +719,10 @@ test.for([
       signal,
     );
 
-    assert.equal(
-      await within(f.closed, 5000, 'the familiar exit'),
-      1,
-      f.output(),
-    );
+    const { code, at } = await testWait(closed, 'the familiar exit');
+    const elapsed = at - (await stat(ended)).mtimeMs;
+    assert.ok(elapsed < 5000, `exit after EOF took ${elapsed} ms`);
+    assert.equal(code, 1, f.output());
 
     assert.match(
       await readFile(f.report, 'utf8'),

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import type { Refusal } from '../../../src/errors.js';
+import { Workspace } from '../../../src/memory/workspace.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { TurnGate, holdConnect } from '../../fixtures/agent.js';
 import {
@@ -35,14 +36,14 @@ test('a same-runtime model choice made while a finished turn settles waits and a
   try {
     a.gate = gate;
     const sending = coordinator.send('Start');
-    await within(gate.entered, 2000, 'the gated turn');
+    await within(gate.entered, 'the gated turn');
     a.replied = true;
     // the picker opens while the familiar holds the reply open
     assert.equal(await coordinator.refreshModels(), true);
     const release = coordinator.holdPromptDelivery();
     const before = a.selections.length;
     gate.open();
-    await within(settlement.entered, 2000, 'the post-turn save');
+    await within(settlement.entered, 'the post-turn save');
     assert.equal(coordinator.snapshot.phase, 'running');
     assert.equal(session.replied, false);
 
@@ -63,7 +64,7 @@ test('a same-runtime model choice made while a finished turn settles waits and a
     assert.deepEqual(a.selections.slice(before), []);
     assert.deepEqual(coordinator.snapshot.queue, ['/after']);
     settlement.release();
-    assert.equal(await within(outcome, 2000, 'the model choice'), undefined);
+    assert.equal(await within(outcome, 'the model choice'), undefined);
     assert.deepEqual(a.selections.slice(before), [['a-big', 'high']]);
     assert.equal(coordinator.snapshot.conversation!.sessions.a!.model, 'a-big');
     assert.equal(coordinator.snapshot.phase, 'idle');
@@ -79,7 +80,7 @@ test('a same-runtime model choice made while a finished turn settles waits and a
       ['/after', 'a-big'],
     );
 
-    await within(sending, 2000, 'the turn');
+    await within(sending, 'the turn');
     const { id } = coordinator.snapshot.conversation!;
     await coordinator.close();
 
@@ -118,7 +119,7 @@ for (const outcome of [
       const id = coordinator.snapshot.conversation!.id;
       a.gate = gate;
       const sending = coordinator.send('Start');
-      await within(gate.entered, 2000, 'the gated turn');
+      await within(gate.entered, 'the gated turn');
 
       const release =
         outcome === 'queued interrupt'
@@ -127,7 +128,7 @@ for (const outcome of [
 
       const before = a.selections.length;
       gate.open();
-      await within(settlement.entered, 2000, 'the post-turn save');
+      await within(settlement.entered, 'the post-turn save');
       assert.equal(coordinator.snapshot.phase, 'running');
       assert.equal(session.replied, false);
       let refusal: unknown;
@@ -156,7 +157,7 @@ for (const outcome of [
         await closing;
       } else settlement.fail(new Error('disk full'));
 
-      await within(lapsed, 2000, 'the lapsed choice');
+      await within(lapsed, 'the lapsed choice');
 
       // the picker reports a rejected choice; the saved row already says why. an error phase or close reports nothing either way
       if (outcome === 'interrupt' || outcome === 'queued interrupt') {
@@ -175,7 +176,7 @@ for (const outcome of [
       if (outcome === 'close')
         assert.equal((refusal as Refusal).reported, false);
 
-      await within(sending, 2000, 'the turn');
+      await within(sending, 'the turn');
 
       if (release)
         await until('the queued turn', () =>
@@ -478,9 +479,9 @@ test('a close that starts while a finished turn settles keeps the closing phase'
   try {
     a.gate = gate;
     const sending = coordinator.send('Start');
-    await within(gate.entered, 2000, 'the gated turn');
+    await within(gate.entered, 'the gated turn');
     gate.open();
-    await within(settlement.entered, 2000, 'the post-turn save');
+    await within(settlement.entered, 'the post-turn save');
     // the save after the turn runner's is settlement's own, past its closed check
     const holding = ConversationStore.prototype.save;
 
@@ -492,11 +493,11 @@ test('a close that starts while a finished turn settles keeps the closing phase'
     };
 
     settlement.release();
-    await within(settling.promise, 2000, 'the settlement save');
+    await within(settling.promise, 'the settlement save');
     const closing = coordinator.close();
     held.resolve();
     await closing;
-    await within(sending, 2000, 'the turn');
+    await within(sending, 'the turn');
     assert.equal(coordinator.snapshot.phase, 'closing');
   } finally {
     held.resolve();
@@ -620,6 +621,7 @@ for (const stage of ['startup', 'recovery'])
     const h = await harness(t, undefined, coordinationFixture);
     const held = Promise.withResolvers<void>();
     const connecting = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
     h.state.hold = held.promise;
     const reviewing = h.coordinator.review('plan.md');
 
@@ -642,24 +644,31 @@ for (const stage of ['startup', 'recovery'])
 
           await close(stop);
         });
+
+        const status = Workspace.prototype.status;
+
+        vi.spyOn(Workspace.prototype, 'status').mockImplementation(
+          async function (this: Workspace) {
+            const result = await status.call(this);
+
+            if (result.dirty) {
+              connecting.resolve();
+              await release.promise;
+            }
+
+            return result;
+          },
+        );
       }
 
       const switching = h.coordinator
         .selectModel({ agent: 'codex', id: 'codex-model' })
         .catch(() => {});
 
-      if (stage === 'startup')
-        await within(connecting.promise, 2000, 'destination connect');
-      else
-        await until(
-          'held review switch',
-          () => h.coordinator.snapshot.phase === 'recovery',
-        );
-
-      await h.coordinator.interrupt();
-
-      if (stage === 'recovery') await h.coordinator.recoverMemory('accept');
-
+      await within(connecting.promise, 2000, stage);
+      const stopping = h.coordinator.interrupt();
+      release.resolve();
+      await stopping;
       await switching;
       assert.equal(h.coordinator.snapshot.conversation?.agent, 'claude');
       assert.equal(h.coordinator.snapshot.pendingModel, undefined);
@@ -667,6 +676,7 @@ for (const stage of ['startup', 'recovery'])
 
       if (stage === 'recovery') assert.equal(h.codex.sessions.length, 0);
     } finally {
+      release.resolve();
       held.resolve();
       await reviewing;
     }
@@ -791,7 +801,7 @@ test("a steered image whose reply lands after the turn's result joins the turn a
   }
 });
 
-test('a /model switch held by memory recovery is pending until a stop drops it', async () => {
+test('Escape cancels a /model switch during automatic archival', async () => {
   const { coordinator, claude, codex } = await exhaustion();
 
   try {
@@ -804,13 +814,30 @@ test('a /model switch held by memory recovery is pending until a stop drops it',
       await close(stop);
     });
 
+    const status = Workspace.prototype.status;
+    let stopping: Promise<void> | undefined;
+
+    vi.spyOn(Workspace.prototype, 'status').mockImplementation(async function (
+      this: Workspace,
+    ) {
+      const result = await status.call(this);
+
+      if (result.dirty) stopping ??= coordinator.interrupt();
+
+      return result;
+    });
+
     await coordinator.selectModel({ agent: 'codex', id: 'gpt-6.1-astra' });
-    assert.equal(coordinator.snapshot.phase, 'recovery');
+    assert.ok(stopping);
+    await stopping;
     assert.equal(coordinator.snapshot.pendingModel, undefined);
-    assert.ok(coordinator.switchAwaitingRecovery);
-    await coordinator.interrupt();
-    assert.ok(!coordinator.switchAwaitingRecovery);
-    await coordinator.recoverMemory('accept');
+
+    assert.ok(
+      coordinator.snapshot.items.some(({ text }) =>
+        text.includes('Using accepted memory.'),
+      ),
+    );
+
     assert.equal(coordinator.snapshot.phase, 'idle');
     assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
     assert.equal(codex.sessions.length, 0);

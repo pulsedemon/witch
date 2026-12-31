@@ -1,3 +1,4 @@
+import { pullRequestIdentity } from '../repository/pull-requests.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isFamiliarAction } from '../../agents/familiar-report.js';
@@ -826,6 +827,24 @@ async function claimOutcome(
     ],
   };
 
+  // the read cannot spend the claim transaction's remaining budget.
+  const at = Date.now();
+  const budget = Math.min(2000, request.deadline - at - 5000);
+  const readOpened = host.work.readOpenedPullRequest;
+
+  const openedRequest =
+    opened &&
+    readOpened &&
+    budget > 0 &&
+    !state.restoreOpened &&
+    host.work.fresh(owner.project, action.input.reference)
+      ? await beforeDeadline(
+          readOpened(opened, AbortSignal.timeout(budget)),
+          at + budget,
+        ).catch(() => undefined)
+      : undefined;
+
+  const identity = openedRequest && pullRequestIdentity(openedRequest);
   let claim;
   let previous: TaskClaim | undefined;
 
@@ -846,6 +865,10 @@ async function claimOutcome(
               return;
             }
 
+            const fresh =
+              identity !== undefined &&
+              host.work.fresh(current.owner.project, action.input.reference);
+
             // the live bookkeeping changes before its save, so a failed save has still applied it
             try {
               await host.work.claimed(
@@ -856,6 +879,9 @@ async function claimOutcome(
                 action.withClaim !== undefined,
                 previous,
               );
+
+              if (fresh && identity)
+                host.work.witness(current.owner.conversation, identity, at);
             } finally {
               state.applied = true;
             }

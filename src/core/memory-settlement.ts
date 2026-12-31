@@ -1,14 +1,15 @@
-import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, readdir, realpath } from 'node:fs/promises';
-import { join } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
-import { previewIndex } from '../memory/index-files.js';
-import { printable } from '../memory/names.js';
 import { errorMessage, Refusal } from '../errors.js';
-import { openWithoutSymlinks } from '../persistence/open-file.js';
-import type { MemoryConflict, Workspace } from '../memory/workspace.js';
-import type { Recovery } from './snapshot.js';
+import { main } from '../memory/names.js';
+import {
+  archiveMemory,
+  markMemoryArchiveShown,
+  pendingMemoryArchives,
+} from '../memory/recovery-archive.js';
+import type { Workspace } from '../memory/workspace.js';
+import type { Reconcile } from '../memory/reconcile.js';
+import type { MemoryScope } from '../memory/memory.js';
+import { LockedElsewhere, type StateStore } from '../persistence/store.js';
+import { stagedSession, type ConversationRecord } from './state.js';
 
 interface SettlementHost {
   /** whether a native run is active. */
@@ -33,19 +34,39 @@ export class MemorySettlement {
   /** a settlement is waiting for a native run to end. */
   private waiting = false;
   private readonly reaches = new Set<() => void>();
+  private exiting?: Promise<unknown>;
 
   constructor(private readonly host: SettlementHost) {}
 
+  get hasWriter(): boolean {
+    return !!this.exiting || this.host.running();
+  }
+
+  trackExit(
+    exit: Promise<unknown>,
+    stopped: () => void,
+    failed: (error: unknown) => void,
+  ): void {
+    this.exiting = exit;
+
+    void exit.then(() => {
+      if (this.exiting !== exit) return;
+
+      this.exiting = undefined;
+      stopped();
+    }, failed);
+  }
+
   /** the user's interrupt can't stop a run the agent started, so it stops the wait on it instead. true when such a run is active. */
   release(): boolean {
-    if (!this.host.running() || !this.host.independent()) return false;
+    if (!this.hasWriter || !this.host.independent()) return false;
 
     if (this.released) return true;
 
     this.released = true;
 
     const unsubscribe = this.host.subscribe(() => {
-      if (this.host.running()) return;
+      if (this.hasWriter) return;
 
       this.released = false;
       unsubscribe();
@@ -82,7 +103,7 @@ export class MemorySettlement {
     let overlapped = false;
 
     // no await between the last check and the mark, so a run starting now meets the refusal
-    while (host.running() && !this.released && !host.abandoned()) {
+    while (this.hasWriter && !this.released && !host.abandoned()) {
       this.waiting = true;
       overlapped ||= host.independent();
 
@@ -103,14 +124,14 @@ export class MemorySettlement {
 
     if (host.abandoned()) return;
 
-    const beside = host.running();
+    const beside = this.hasWriter;
 
     return this.marked(() => work(beside, overlapped || beside));
   }
 
   /** unlike publication, a reset cannot run beside a writer even after an interrupt. */
   async exclusive<T>(work: () => Promise<T>): Promise<T> {
-    if (this.host.running() || this.host.abandoned())
+    if (this.hasWriter || this.host.abandoned())
       throw new Refusal(
         'Wait for the native run to finish before changing memory',
       );
@@ -129,268 +150,177 @@ export class MemorySettlement {
   }
 }
 
-/** git lists a nested repository as one entry, but discard removes all its files. */
-async function unreadable(workspace: Workspace, error: unknown, index: string) {
-  const hash = createHash('sha256').update(index);
-  const unchecked: string[] = [];
-  const root = await realpath(workspace.root);
+export class MemoryPublicationError extends Error {}
 
-  async function visit(path: string) {
-    const file = join(root, path);
-    hash.update(JSON.stringify(path));
-
-    try {
-      const stat = await lstat(file, { bigint: true });
-      hash.update(`${stat.ino}:${stat.mode}:${stat.size}:${stat.ctimeNs}\n`);
-
-      if (stat.isDirectory()) {
-        for (const name of (await readdir(file)).sort()) {
-          if (!path && name === '.git') continue;
-
-          await visit(join(path, name));
-        }
-      } else if (stat.isFile()) {
-        // a FIFO or symlink swapped in after lstat must not block or redirect the read
-        const handle = await openWithoutSymlinks(
-          file,
-          constants.O_RDONLY | constants.O_NONBLOCK,
-        );
-
-        try {
-          const opened = await handle.stat({ bigint: true });
-
-          if (
-            !opened.isFile() ||
-            opened.ino !== stat.ino ||
-            opened.dev !== stat.dev
-          )
-            throw new Error(`Replaced while reading: ${path}`);
-
-          const contents = createHash('sha256');
-
-          for await (const chunk of handle.createReadStream({
-            autoClose: false,
-          }))
-            contents.update(chunk as Buffer);
-
-          hash.update(contents.digest());
-        } finally {
-          await handle.close();
-        }
-      } else if (!stat.isSymbolicLink()) unchecked.push(path);
-    } catch (cause) {
-      hash.update(errorMessage(cause));
-      unchecked.push(path);
-    }
-  }
-
-  await visit('');
-  const reason = printable(errorMessage(error));
-
-  const diff = await workspace
-    .diff()
-    .catch((cause: unknown) => printable(errorMessage(cause)));
-
-  return {
-    identity: hash.digest('hex'),
-    discardOnly: true,
-    confirmDiscard: true,
-    diff: [
-      `Cannot read pending notes: ${reason}`,
-      ...unchecked.map((path) => 'Unchecked: ' + printable(path || '.')),
-      diff,
-    ].join('\n'),
-  };
+async function publishMemory(
+  workspace: Workspace,
+  receipt: string | null,
+  reconcile?: Reconcile,
+) {
+  return workspace.publish(receipt, reconcile, true).catch((error: unknown) => {
+    throw new MemoryPublicationError(errorMessage(error), { cause: error });
+  });
 }
 
-export async function capturePending(workspace: Workspace) {
-  const { staged, notes } = await previewIndex(workspace);
-  const previous = notes?.previous ?? (await workspace.revision());
-
-  return {
-    notes,
-    staged,
-    previous,
-    identity: [previous, staged, notes?.tree].join(':'),
-  };
-}
-
-export async function pendingNotes(workspace: Workspace) {
-  const { root, memory } = workspace;
-
-  try {
-    const { notes, staged, previous, identity } =
-      await capturePending(workspace);
-
-    if (!notes) {
-      const stagedDiff = await workspace.diff({ previous, tree: staged });
-
-      if (!stagedDiff && !(await workspace.isDirty())) return;
-
-      return {
-        identity,
-        discardOnly: true,
-        diff: `Only staged changes remain. Discard to clear them.\n\n${stagedDiff}`,
-      };
-    }
-
-    const stagedPaths = (
-      await memory.git(root, [
-        'diff',
-        '--name-only',
-        '--no-renames',
-        '-z',
-        previous,
-        staged,
-      ])
-    )
-      .split('\0')
-      .filter(Boolean);
-
-    // staged versions the worktree still matches commit unchanged
-    const replaced = stagedPaths.length
-      ? await workspace.patch([staged, notes.tree], stagedPaths)
-      : '';
-
-    const diff = await workspace.diff(notes);
-
-    return {
-      identity,
-      diff: replaced
-        ? `${diff}\n\nStaged versions that Accept replaces with the worktree's:\n${replaced}`
-        : diff,
-    };
-  } catch (error) {
-    const index = await memory.git(root, ['ls-files', '--stage', '-z']);
-    const fallback = await unreadable(workspace, error, index);
-
-    const stagedDiff = await workspace
-      .patch(['--cached'])
-      .catch((cause: unknown) => printable(errorMessage(cause)));
-
-    return {
-      ...fallback,
-      diff: stagedDiff
-        ? fallback.diff +
-          '\n\nStaged changes that will be discarded:\n' +
-          stagedDiff
-        : fallback.diff,
-    };
-  }
-}
-
-/** each workspace's recovery as last settled, so the next preview of one that still waits takes over its key. */
-const waiting = new WeakMap<Workspace, Recovery>();
-const keys = new WeakMap<Recovery, object>();
-
-/**
- * the same object for every preview settlement returns of one recovery, until the preview's content changes or the
- * recovery is settled. the previews themselves are new objects each time, which the recovery view's key guard needs.
- */
-export const recoveryKey = (recovery: Recovery): object =>
-  keys.get(recovery) ?? recovery;
-
-/**
- * publish eligible commits and offer recovery for conflicts or remaining edits. a captured refusal can publish while
- * later edits are pending. `beside` an active run, ordinary publication waits for a later settlement, since it
- * rebases the worktree that run may be writing.
- */
+/** settles committed saves and preserves drafts while the caller owns the memory writer gate. */
 export async function settleMemory(
   workspace: Workspace,
   beside = false,
-): Promise<{ recovery?: Recovery; failure?: string }> {
-  let dirty = false;
-  let conflict: MemoryConflict | undefined;
-  let failure: string | undefined;
+  deterministic = false,
+  conversation?: ConversationRecord,
+  sessionScope?: MemoryScope,
+): Promise<boolean> {
+  if (beside) {
+    if (await workspace.exists()) {
+      const base = await workspace.refusalBase();
 
-  if (await workspace.exists()) {
-    const status = await workspace.status();
-    dirty = status.dirty;
-    const base = status.ahead !== 0 ? await workspace.refusalBase() : undefined;
-
-    if ((base || !(dirty || beside)) && status.ahead !== 0) {
-      try {
-        const result = await workspace.publish(base ?? null);
-
-        if (result !== 'published') conflict = result;
-      } catch (error) {
-        failure = errorMessage(error);
-      }
-
-      if (base && !conflict) dirty = await workspace.isDirty();
+      if (base)
+        await publishMemory(
+          workspace,
+          base,
+          deterministic ? undefined : workspace.memory.reconcile,
+        );
     }
 
-    // accept or keep mine would publish the markers a stuck rebase leaves
-    if (await workspace.rebaseStopped())
-      throw new Error('memory is stuck in a rebase that could not be aborted.');
+    return false;
   }
 
-  // a preview beside a writer still binds decisions, which wait for the writer at admission
-  const pending =
-    dirty && !conflict ? await pendingNotes(workspace) : undefined;
+  const writer = {
+    activity: conversation?.activity?.id,
+    notesRun: conversation?.notesRun?.id,
+  };
 
-  const recovery: Recovery | undefined = pending
-    ? {
-        kind: 'pending',
-        paths: [],
-        ...pending,
-        root: workspace.root,
+  const refusalTree = conversation?.notesRun?.refusalTree;
+
+  // a refused capture may be durable in state before its commit reaches the ref.
+  if (refusalTree) {
+    await workspace.memory.git(workspace.memory.root, [
+      'update-ref',
+      `refs/witch/memory-captures/${workspace.id}/${refusalTree}`,
+      refusalTree,
+    ]);
+  }
+
+  if (!(await workspace.repairWorktree(writer))) {
+    if (conversation) clearMemoryActivity(conversation, false);
+
+    return false;
+  }
+
+  const reconciliation = deterministic ? undefined : workspace.memory.reconcile;
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const { head, dirty, ahead } = await workspace.status();
+    const receipt = await workspace.refusalBase();
+
+    if (dirty) {
+      await archiveMemory(workspace, { head, revision: head }, writer);
+
+      continue;
+    }
+
+    if (receipt || ahead !== 0) {
+      const result = await publishMemory(
+        workspace,
+        receipt ?? null,
+        reconciliation,
+      );
+
+      if (result !== 'published') {
+        const accepted = await workspace.memory.resolve(main);
+
+        // accepted memory moved after the conflict, so publication may apply cleanly now
+        if (result.identity !== accepted && attempt < 4) continue;
+
+        await archiveMemory(
+          workspace,
+          { head: await workspace.revision(), revision: accepted },
+          writer,
+        );
+
+        continue;
       }
-    : conflict
-      ? {
-          kind: 'conflict',
-          ...conflict,
-          root: workspace.root,
-        }
-      : undefined;
+    }
 
-  const previous = waiting.get(workspace);
+    await workspace.alignSettledRefusal();
 
-  if (recovery) {
-    keys.set(
-      recovery,
-      previous && isDeepStrictEqual(previous, recovery)
-        ? recoveryKey(previous)
-        : {},
-    );
+    if (await workspace.isDirty()) continue;
 
-    waiting.set(workspace, recovery);
-  } else waiting.delete(workspace);
+    const archived = (await pendingMemoryArchives(workspace)).length > 0;
 
-  return { recovery, failure };
+    if (archived) await workspace.refreshAccepted();
+
+    // alignment can remove the last file under a directory granted to the live session.
+    if (sessionScope) await workspace.prepare(sessionScope);
+
+    if (conversation) clearMemoryActivity(conversation, archived);
+
+    return archived;
+  }
+
+  throw new Error('Memory kept changing during settlement');
 }
 
-/** what the agent is told while a recovery waits for the user's decision, since Witch runs it no turn that could say so. */
-export function recoveryNotice({ kind, paths, root }: Recovery): string {
-  // a name can hold a comma or a line break, which JSON keeps apart from the next name and from the instructions
-  const where = paths.length
-    ? ` Conflicting paths, as a JSON array: ${JSON.stringify(paths.map((path) => join(root, path)))}.`
-    : '';
+function clearMemoryActivity(
+  conversation: ConversationRecord,
+  archived: boolean,
+) {
+  delete conversation.pendingNotes;
+  delete conversation.notesRun;
+  delete conversation.activity;
 
-  const cause =
-    kind === 'conflict'
-      ? `Witch couldn't publish your memory notes: they conflict with another conversation's.${where}`
-      : 'Memory notes in this conversation were left unsaved.';
+  if (archived) {
+    for (const reference of Object.values(conversation.sessions))
+      delete reference.deliveredRevision;
 
-  return `${cause} Your user settles this in Witch's memory recovery, and until then Witch runs no turn and takes no /review request in this conversation. Write no memory notes meanwhile, leave commits that need a /review unpushed without requesting one again, finish the work that needs neither, and say in your reply that memory recovery blocks the rest.`;
+    const staged = stagedSession(conversation);
+
+    if (staged) delete staged.deliveredRevision;
+
+    if (conversation.handoff?.previousSession)
+      delete conversation.handoff.previousSession.deliveredRevision;
+  }
 }
 
-/** closing skips operation settlement, so publish any accepted recovery after the native writer stops. a conflict leaves the commit on its branch for the next open to settle. */
-export async function publishOnClose(
-  workspace?: Workspace,
-): Promise<MemoryConflict | undefined> {
-  if (!workspace || !(await workspace.exists())) return;
+/** displays one transient notice per archive and records it only after display. */
+export function memoryArchiveNotices(
+  notice: (text: string) => void,
+  closed: () => boolean,
+) {
+  const shown = new Set<string>();
 
-  const status = await workspace.status();
+  const display = async (workspace: Workspace) => {
+    for (const id of await pendingMemoryArchives(workspace)) {
+      if (closed()) return;
 
-  if (status.ahead === 0) return;
+      const key = `${workspace.id}/${id}`;
 
-  const base = await workspace.refusalBase();
+      if (!shown.has(key)) {
+        notice(`Memory archive ${key} kept locally. Using accepted memory.`);
+        shown.add(key);
+      }
 
-  // a captured refusal publishes from its tree, whatever a later run left unsaved
-  if (!base && status.dirty) return;
+      await markMemoryArchiveShown(workspace, id);
+    }
+  };
 
-  const result = await workspace.publish(base ?? null);
+  return async (workspace: Workspace, inactive?: StateStore) => {
+    if (closed()) return;
 
-  if (result !== 'published') return result;
+    try {
+      // the launch sweep and conversation switch release the source before its notice can be shown.
+      const files = await inactive?.claim(workspace.id);
+
+      try {
+        await display(workspace);
+      } finally {
+        await files?.close();
+      }
+    } catch (error) {
+      if (!(error instanceof LockedElsewhere) && !closed())
+        notice(
+          `Could not record memory archive notice: ${errorMessage(error)}`,
+        );
+    }
+  };
 }

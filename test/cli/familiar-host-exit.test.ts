@@ -17,6 +17,7 @@ import {
   hostPollHook,
   standInHost,
 } from '../fixtures/stand-in-host.js';
+import { testWait } from '../fixtures/probe-clock.js';
 import { exists, within, written } from '../fixtures/within.js';
 
 /** the prompt stays open on stdin, or the host holds the selected update unanswered. */
@@ -151,7 +152,7 @@ test("a watched Claude familiar whose stderr reader closes keeps draining Claude
     await chmod(claude, 0o700);
     f.child.stderr.destroy();
     f.child.stdin.end();
-    assert.equal(await within(f.closed, 20_000, 'wrapper exit'), 0);
+    assert.equal(await testWait(f.closed, 'wrapper exit', 20_000), 0);
   } finally {
     await f.close();
   }
@@ -169,9 +170,11 @@ for (const runtime of ['claude', 'opencode'] as const)
 
     // the held first update carries the review digests, sent before the native run starts
     await witch.held('familiar-update', t.signal);
+    // a macOS directory watch can miss the pid write while the watch starts up.
+    await writeFile(started, '', { flag: 'a' });
 
     const read = async () => {
-      const text = await readFile(started, 'utf8').catch(() => '');
+      const text = await readFile(started, 'utf8');
 
       try {
         return runtime === 'claude'
@@ -182,7 +185,7 @@ for (const runtime of ['claude', 'opencode'] as const)
       }
     };
 
-    await written(review.checkout, async () => !!(await read()), t.signal);
+    await written(started, async () => !!(await read()), t.signal);
     const pid = (await read())!;
     const native = await identifyProcess(pid);
     assert.ok(native);

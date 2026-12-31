@@ -78,31 +78,21 @@ function dragText(ui: Mounted['ui'], text: string) {
   );
 }
 
-for (const surface of ['help', 'approval', 'pending', 'conflict'] as const) {
+for (const surface of ['help', 'approval'] as const) {
   test(`${surface} body supports same-read drag, word and line copy without acting on its controls`, async () => {
     const mounted = await mount(
       surface === 'help'
         ? {}
-        : surface === 'approval'
-          ? {
-              requests: [
-                {
-                  id: 'r',
-                  kind: 'approval',
-                  title: 'Approval probe',
-                  detail: 'alpha beta gamma',
-                },
-              ],
-            }
-          : {
-              phase: 'recovery',
-              recovery: {
-                kind: surface,
-                paths: [],
-                root: '/work',
-                diff: 'alpha beta gamma',
+        : {
+            requests: [
+              {
+                id: 'r',
+                kind: 'approval',
+                title: 'Approval probe',
+                detail: 'alpha beta gamma',
               },
-            },
+            ],
+          },
     );
 
     const { ui, copied, confirmations, calls } = mounted;
@@ -158,7 +148,7 @@ for (const surface of ['help', 'approval', 'pending', 'conflict'] as const) {
   });
 }
 
-test('a wrapped note copies source spaces across rows while recovery diff rows stay separate', async () => {
+test('a wrapped note copies source spaces across rows', async () => {
   const note = await mount({}, 18, 40);
 
   Object.assign(note.coordinator, {
@@ -205,39 +195,6 @@ test('a wrapped note copies source spaces across rows while recovery diff rows s
     );
   } finally {
     await change(note.ui.unmount);
-  }
-
-  const diff = await mount(
-    {
-      phase: 'recovery',
-      recovery: {
-        kind: 'pending',
-        identity: 'shown',
-        root: '/work',
-        paths: [],
-        diff: '+abcdef',
-      },
-    },
-    7,
-    40,
-  );
-
-  try {
-    assert.ok(diff.ui.text().includes('+abcd'), 'wrapped recovery diff');
-    const [x, y] = cell(diff.ui, '+abcd');
-    const [end, last] = cell(diff.ui, 'ef');
-
-    await copy(
-      diff,
-      left('press', x, y) +
-        left('drag', end + 1, last) +
-        left('release', end + 1, last),
-      '+abcd\nef',
-    );
-
-    await copy(diff, click(0, 0) + click(end, last).repeat(3), 'ef');
-  } finally {
-    await change(diff.ui.unmount);
   }
 });
 
@@ -362,16 +319,16 @@ const long = Array.from({ length: 80 }, (_, row) => `row ${row + 1}`).join(
   '\n',
 );
 
+const longApproval = {
+  id: 'long',
+  kind: 'approval' as const,
+  title: 'Long approval',
+  detail: long,
+};
+
 test('wheel, drag and copy in one read use the latest page scroll position', async () => {
   const mounted = await mount({
-    phase: 'recovery',
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      root: '/work',
-      paths: [],
-      diff: long,
-    },
+    requests: [longApproval],
   });
 
   try {
@@ -391,20 +348,12 @@ test('wheel, drag and copy in one read use the latest page scroll position', asy
   }
 });
 
-test('a batched replacement recovery cannot retain a matching range, click run or edge drag', async () => {
-  const a = {
-    kind: 'pending' as const,
-    identity: 'shown',
-    root: '/work',
-    paths: [],
-    diff: long,
-  };
-
-  const mounted = await mount({ phase: 'recovery', recovery: a });
+test('a batched replacement approval cannot retain a matching range, click run or edge drag', async () => {
+  const mounted = await mount({ requests: [longApproval] });
   const { ui, coordinator, copied } = mounted;
 
   try {
-    assert.ok(ui.text().includes('row 1\n'), 'recovery A');
+    assert.ok(ui.text().includes('row 1\n'), 'original approval');
     const baseline = vi.getTimerCount();
     const visibleRows = [...ui.text().matchAll(/row \d+/g)].length;
     const [x, y] = cell(ui, 'row 1');
@@ -422,20 +371,27 @@ test('a batched replacement recovery cannot retain a matching range, click run o
 
     const before = copied.length;
     const firstFrame = ui.frames().length;
-    const b = { ...a, diff: long.replace('row 3\n', 'middle B\n') };
-    coordinator.publish({ phase: 'editing' });
-    coordinator.publish({ phase: 'recovery', recovery: b });
+    coordinator.publish({ requests: [] });
+
+    coordinator.publish({
+      requests: [
+        {
+          ...longApproval,
+          id: 'replacement',
+          detail: long.replace('row 3\n', 'middle B\n'),
+        },
+      ],
+    });
+
     await write(ui, CMD_C);
     await advance(40);
-    assert.ok(ui.text().includes('middle B'), 'recovery B');
+    assert.ok(ui.text().includes('middle B'), 'replacement approval');
 
     assert.ok(
       ui
         .frames()
         .slice(firstFrame)
-        .every((frame) =>
-          stripAnsi(frame).includes('Unfinished memory changes'),
-        ),
+        .every((frame) => stripAnsi(frame).includes(longApproval.title)),
     );
 
     assert.equal(copied.length, before);
@@ -455,38 +411,45 @@ test('a batched replacement recovery cannot retain a matching range, click run o
 
 for (const edge of ['top', 'bottom'] as const) {
   test(`a held page ${edge} scroll advances on ticks and ends on release, lost motion or unmount`, async () => {
-    const mounted = await mount({
-      phase: 'recovery',
-      recovery: {
-        kind: 'pending',
-        identity: 'shown',
+    const mounted = await mount({});
+    const { ui, coordinator } = mounted;
+
+    Object.assign(coordinator, {
+      memoryView: async () => ({
+        revision: 'r',
         root: '/work',
-        paths: [],
-        diff: long,
-      },
+        scope: 'project',
+      }),
     });
 
-    const { ui } = mounted;
+    Object.assign(coordinator.memory, {
+      catalog: async () => [{ path: 'long.md' }],
+      read: async () => '```\n' + long + '\n```',
+    });
+
     const first = () => Number(/row (\d+)/.exec(ui.text())?.[1]);
     const outside = edge === 'top' ? 0 : 23;
 
     try {
+      await openCommand(ui, '/memory', 'long.md');
+      await write(ui, 'long.md' + ENTER);
       assert.equal(first(), 1, 'first page');
 
       if (edge === 'top') {
-        await write(ui, '\u001b[<65;2;5M'.repeat(5));
+        for (let row = 0; row < 5; row++) await write(ui, '\u001b[<65;2;5M');
+
         assert.equal(first(), 6, 'five rows down');
       }
 
-      const baseline = vi.getTimerCount();
       const [x, y] = cell(ui, `row ${first()}`);
       await write(ui, left('press', x, y) + left('drag', x, outside));
       assert.equal(first(), edge === 'top' ? 5 : 2, 'one edge step');
-      assert.equal(vi.getTimerCount(), baseline + 1);
       await advance(150);
       assert.equal(first(), edge === 'top' ? 2 : 5, ui.text());
       await write(ui, left('release', x, outside));
-      assert.equal(vi.getTimerCount(), baseline);
+      const released = first();
+      await advance(150);
+      assert.equal(first(), released);
       const [nextX, nextY] = cell(ui, `row ${first()}`);
 
       await write(
@@ -494,14 +457,15 @@ for (const edge of ['top', 'bottom'] as const) {
         left('press', nextX, nextY) + left('drag', nextX, outside),
       );
 
-      assert.equal(vi.getTimerCount(), baseline + 1, 'second edge timer');
       await write(ui, '\u001b[<35;1;1M');
-      assert.equal(vi.getTimerCount(), baseline);
       const stopped = first();
       await advance(150);
       await write(ui, left('drag', nextX, outside));
       assert.equal(first(), stopped);
-      assert.equal(vi.getTimerCount(), baseline);
+
+      if (edge === 'top') await write(ui, '\u001b[<65;2;5M');
+
+      const beforeUnmount = first();
       const [lastX, lastY] = cell(ui, `row ${first()}`);
 
       await write(
@@ -509,7 +473,7 @@ for (const edge of ['top', 'bottom'] as const) {
         left('press', lastX, lastY) + left('drag', lastX, outside),
       );
 
-      assert.equal(vi.getTimerCount(), baseline + 1, 'timer before unmount');
+      assert.notEqual(first(), beforeUnmount);
     } finally {
       await change(ui.unmount);
       assert.equal(vi.getTimerCount(), 0);
@@ -770,45 +734,6 @@ test('an MCP request covering a page owns copying before and after both view tra
     await write(ui, CMD_C);
     assert.deepEqual(copied, ['/new', 'payload']);
     assert.deepEqual(mounted.calls, []);
-  } finally {
-    await change(ui.unmount);
-  }
-});
-
-test('a request that covers recovery before the next frame blocks copying the recovery selection', async () => {
-  const text = '+memory recovery line';
-
-  const mounted = await mount({
-    phase: 'recovery',
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      root: '/work',
-      paths: [],
-      diff: text,
-    },
-  });
-
-  const { ui, coordinator, copied } = mounted;
-
-  try {
-    await advance(600);
-    await write(ui, dragText(ui, text));
-
-    await change(() => {
-      coordinator.publish({
-        nativeRunning: true,
-        requests: [
-          { id: 'r', kind: 'approval', title: 'rm -rf build', detail: '{}' },
-        ],
-      });
-
-      ui.stdin.write(CMD_C);
-    });
-
-    await advance(40);
-    assert.ok(ui.text().includes('rm -rf build'), ui.text());
-    assert.deepEqual(copied, []);
   } finally {
     await change(ui.unmount);
   }

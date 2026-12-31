@@ -545,10 +545,10 @@ describe('an interrupted initial reconnect leaves the prompt queued without an e
           });
 
           const sending = coordinator.send('Queued');
-          await within(connecting.promise, 2000, 'the reconnect');
+          await within(connecting.promise, 'the reconnect');
           await coordinator.interrupt();
           release.resolve();
-          await within(sending, 2000, 'the send');
+          await within(sending, 'the send');
           assert.equal(coordinator.snapshot.phase, 'idle');
           assert.equal(coordinator.snapshot.error, undefined);
           assert.deepEqual(coordinator.snapshot.queue, ['Queued']);
@@ -581,12 +581,12 @@ describe('an unrelated initial reconnect failure remains visible', () => {
           a.failConnect = false;
           a.beforeConnect = holdConnect(connecting, release, { failure });
           const sending = coordinator.send('Queued');
-          await within(connecting.promise, 2000, 'the reconnect');
+          await within(connecting.promise, 'the reconnect');
 
           if (interrupt) await coordinator.interrupt();
 
           release.resolve();
-          await within(sending, 2000, 'the send');
+          await within(sending, 'the send');
           assert.equal(coordinator.snapshot.phase, 'idle');
           assert.equal(coordinator.snapshot.error, failure.message);
           assert.deepEqual(coordinator.snapshot.queue, ['Queued']);
@@ -1159,7 +1159,7 @@ test('a failed handoff continuation leaves what was queued during the switch for
     b.gate = gate;
     b.failNext = true;
     const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
-    await within(gate.entered, 2000, 'the continuation');
+    await within(gate.entered, 'the continuation');
     await coordinator.send('/review');
     gate.open();
     await switching;
@@ -1205,7 +1205,7 @@ test("a switch continuation clears a self-started run's pending completion until
       ).publish({ completedRun: 'before the continuation' });
 
     const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
-    await within(gate.entered, 2000, 'the continuation');
+    await within(gate.entered, 'the continuation');
     assert.equal(coordinator.snapshot.completedRun, undefined);
     // the continuation stays open, so a run ending under it can't announce
     run(b);

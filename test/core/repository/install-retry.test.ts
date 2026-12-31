@@ -62,18 +62,13 @@ async function installed() {
   };
 
   const recorded = async () => {
-    const directory = join(install, '.git');
+    const cwd = join(install, '.git');
+    const bases = [];
 
-    const names = (await readdir(directory)).filter((name) =>
-      name.startsWith('witch-refresh-pending.'),
-    );
+    for await (const name of files.glob('witch-refresh-pending.*', { cwd }))
+      bases.push((await readFile(join(cwd, name), 'utf8')).split('\n')[0]);
 
-    return Promise.all(
-      names.map(
-        async (name) =>
-          (await readFile(join(directory, name), 'utf8')).split('\n')[0],
-      ),
-    ).then((bases) => bases.sort());
+    return bases.sort();
   };
 
   const rebuilt = async () =>
@@ -571,7 +566,7 @@ test('each base keeps its own record, and a build clears only the base it built'
   assert.equal(await retryDue(install), 'main');
 });
 
-const pullRequest = (at = 'github.com/o/r') => `https://${at}/pull/7`;
+const prUrl = (at = 'github.com/o/r') => `https://${at}/pull/7`;
 
 /** answers GitHub's branch lookups after `during` sees the ref, from `origin` for o/r and from `others` by `host/owner/name`. */
 const lookups =
@@ -593,6 +588,26 @@ const lookups =
     return { stdout: `${refs.split('\n').includes(field('ref='))}\n` };
   };
 
+function onRemoval(install: string, check: () => Promise<void>) {
+  const prefix = join(install, '.git', 'witch-refresh-pending.');
+  const { rm } = files;
+
+  const spy = vi
+    .spyOn(files, 'rm')
+    .mockImplementation(async (file, options) => {
+      await rm(file, options);
+
+      if (String(file).startsWith(prefix)) await check();
+    });
+
+  syncBuiltinESMExports();
+
+  onTestFinished(() => {
+    spy.mockRestore();
+    syncBuiltinESMExports();
+  });
+}
+
 test("a pass clears records whose base their pull request's repository deleted", async () => {
   const { root, install, origin, other, run, recorded } = await installed();
   const fork = join(root, 'fork.git');
@@ -604,40 +619,37 @@ test("a pass clears records whose base their pull request's repository deleted",
   await git(other, 'push', 'origin', 'main:live', 'main:gone', 'main:old');
   const bases = ['host', 'owner', 'name', 'live', 'gone'];
 
-  for (const [index, base] of bases.entries()) {
-    const at = forked[index];
-    await refreshInstall(install, base, run, { pullRequest: pullRequest(at) });
-  }
+  for (const [i, base] of bases.entries())
+    await refreshInstall(install, base, run, { pullRequest: prUrl(forked[i]) });
 
-  // a record without its pull request names no repository
-  await refreshInstall(install, 'old', run);
+  await refreshInstall(install, 'old', run); // no pr URL to identify the repository
   await git(other, 'push', 'origin', '--delete', 'gone', 'old');
+  await git(install, 'tag', 'refs/heads/gone', 'HEAD'); // rev-parse can mistake this tag for the branch
+  assert.ok((await recorded()).includes('gone'));
+  await git(install, 'config', 'core.filesRefLockTimeout', '0');
+  await git(install, 'config', 'reftable.lockTimeout', '0');
+  const create = () => git(install, 'branch', 'gone');
+  const check = vi.fn(() => assert.rejects(create()));
+  onRemoval(install, check);
   await clearDeletedBases(install, lookups(origin, others));
+  assert.equal(check.mock.calls.length, 1);
+  await create();
   assert.deepEqual(await recorded(), ['host', 'live', 'name', 'old', 'owner']);
 });
 
 test('a newer request or a local branch made during the lookup keeps its record', async () => {
-  const { install, origin, other, run, recorded } = await installed();
-  const directory = join(install, '.git');
-  await git(other, 'push', 'origin', 'main:newer', 'main:local');
-  await refreshInstall(install, 'newer', run, { pullRequest: pullRequest() });
+  const { install, origin, run, recorded } = await installed();
 
-  const [newer] = (await readdir(directory)).filter((name) =>
-    name.startsWith('witch-refresh-pending.'),
-  );
+  const request = (base: string) =>
+    refreshInstall(install, base, run, { pullRequest: prUrl() });
 
-  await refreshInstall(install, 'local', run, { pullRequest: pullRequest() });
-  await git(other, 'push', 'origin', '--delete', 'newer', 'local');
+  await request('newer');
+  await request('local');
 
-  // a fresh generation on every lookup, so it postdates the read whichever record comes first
-  const lookup = lookups(origin, {}, async () => {
-    await writeFile(
-      join(directory, newer!),
-      `newer\n${randomUUID()}\n${pullRequest()}`,
-    );
-
-    // a branch whose symbolic target doesn't exist yet still counts
-    await git(install, 'symbolic-ref', 'refs/heads/local', 'refs/heads/none');
+  const lookup = lookups(origin, {}, async (ref) => {
+    if (ref === 'refs/heads/local')
+      await git(install, 'symbolic-ref', ref, 'refs/heads/none');
+    else if (ref === 'refs/heads/newer') await request('newer');
   });
 
   await clearDeletedBases(install, lookup);
@@ -649,7 +661,7 @@ test('a failed lookup keeps its record and rejects the pass once the others are 
   await git(other, 'push', 'origin', 'main:a', 'main:b', 'main:c');
 
   for (const base of ['a', 'b', 'c'])
-    await refreshInstall(install, base, run, { pullRequest: pullRequest() });
+    await refreshInstall(install, base, run, { pullRequest: prUrl() });
 
   await git(other, 'push', 'origin', '--delete', 'a', 'b', 'c');
   let failed: string | undefined;
@@ -675,7 +687,7 @@ test('a failed lookup keeps its record and rejects the pass once the others are 
 test('a pass leaves a file that only shares the record prefix', async () => {
   const { install, origin } = await installed();
   const stray = join(install, '.git', 'witch-refresh-pending.gone.bak');
-  const text = `gone\n${randomUUID()}\n${pullRequest()}`;
+  const text = `gone\n${randomUUID()}\n${prUrl()}`;
   await writeFile(stray, text);
   await clearDeletedBases(install, lookups(origin));
   assert.equal(await readFile(stray, 'utf8'), text);
@@ -1151,23 +1163,13 @@ test('a fresh request waiting for a previous build to publish stays recorded if 
   const { install, run, calls, recorded } = await installed();
   const cleared = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
-  const { rm } = files;
-  const directory = join(install, '.git');
-  const pending = join(directory, 'witch-refresh-pending.');
-  const admission = join(directory, 'witch-rebuild.lock');
+  const admission = join(install, '.git', 'witch-rebuild.lock');
 
-  const clearing = vi
-    .spyOn(files, 'rm')
-    .mockImplementation(async (file, options) => {
-      await rm(file, options);
+  onRemoval(install, async () => {
+    cleared.resolve();
+    await resume.promise;
+  });
 
-      if (String(file).startsWith(pending)) {
-        cleared.resolve();
-        await resume.promise;
-      }
-    });
-
-  syncBuiltinESMExports();
   const leader = refreshInstall(install, 'main', async () => ({ stdout: '' }));
   let next: Promise<string> | undefined;
 
@@ -1202,8 +1204,6 @@ test('a fresh request waiting for a previous build to publish stays recorded if 
     assert.deepEqual(await recorded(), ['main']);
   } finally {
     resume.resolve();
-    clearing.mockRestore();
-    syncBuiltinESMExports();
     await Promise.allSettled([leader, next]);
   }
 });

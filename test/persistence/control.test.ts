@@ -24,6 +24,7 @@ import {
   envelope,
   identity,
   ring,
+  ringHost,
 } from '../fixtures/control-host.js';
 
 const removalTimer = vi.hoisted(() => ({
@@ -367,18 +368,15 @@ for (const redirect of ['file', 'inbox'] as const) {
       }
 
       // the redirect is in place before the ring starts the read
-      await ring(bound.directory);
+      await ringHost(host);
+      await host.drain();
 
-      await until(
-        'request read or refused',
-        () =>
-          calls() > 0 ||
-          failures.some(
-            (error) => (error as NodeJS.ErrnoException).code === 'ELOOP',
-          ),
+      assert.ok(
+        failures.some(
+          (error) => (error as NodeJS.ErrnoException).code === 'ELOOP',
+        ),
       );
 
-      await host.drain();
       assert.equal(calls(), 0);
 
       assert.deepEqual(
@@ -413,9 +411,9 @@ test('the host cannot create a reply through a redirected parent', async () => {
       request,
     );
 
-    await ring(bound.directory);
-    await until('request handled', () => calls() > 0);
+    await ringHost(host);
     await host.drain();
+    assert.equal(calls(), 1);
     assert.deepEqual(await files.readdir(target), []);
     assert.equal((failures[0] as NodeJS.ErrnoException).code, 'ELOOP');
   } finally {
@@ -475,13 +473,8 @@ test('replacing a parent after open cannot redirect the request being read', asy
   );
 
   await writeJson(join(inbox, name), request);
-  await ring(bound.directory);
-
-  await until(
-    'original request handled',
-    () => actions.length > 0 || failures.length > 0,
-  );
-
+  await ringHost(host);
+  await host.drain();
   await host.close();
   assert.equal(redirected, true);
   assert.deepEqual(actions, [request.action]);
@@ -562,7 +555,6 @@ test('a reply the host holds past 10 s reaches a call on the default window', as
 
     const result = await within(
       callControl(bound, { kind: 'release', claim: randomUUID() }),
-      5000,
       'the held reply',
     );
 
@@ -671,12 +663,24 @@ test('acknowledgement between reply lookup and request read cannot dispatch the 
   let host = await open();
   const calling = callControl(bound, { kind: 'release', claim: randomUUID() });
 
+  // the client gives up after its own deadline, which a stalled step would otherwise outlast unobserved
+  const beforeCallEnds = (step: Promise<unknown>, what: string) =>
+    within(
+      Promise.race([
+        step,
+        calling.then((result) => {
+          throw new Error(`the call ended with ${result.kind} before ${what}`);
+        }),
+      ]),
+      what,
+    );
+
   try {
-    await within(replyRead.promise, 3000, 'reply read');
+    await beforeCallEnds(replyRead.promise, 'reply read');
     // a host looks up the reply only of a request it hasn't parsed, so a reopened host meets the race
     await host.close();
     host = await open();
-    await within(lookup.promise, 3000, 'next reply lookup');
+    await beforeCallEnds(lookup.promise, 'next reply lookup');
     acknowledge.resolve();
     assert.equal((await calling).kind, 'released');
     resumeLookup.resolve();
@@ -697,6 +701,7 @@ test('the host reads a request from disk once while its entry stays, waiting beh
   const waiting = envelope(bound);
   const gate = Promise.withResolvers<void>();
   const started: string[] = [];
+  const entered = Promise.withResolvers<void>();
   const failures: unknown[] = [];
   const reply = join(bound.directory, 'replies', `${waiting.id}.json`);
 
@@ -705,7 +710,10 @@ test('the host reads a request from disk once while its entry stays, waiting beh
     async (request) => {
       started.push(request.id);
 
-      if (request.id === blocking.id) await gate.promise;
+      if (request.id === blocking.id) {
+        entered.resolve();
+        await gate.promise;
+      }
 
       return { kind: 'released' };
     },
@@ -722,12 +730,12 @@ test('the host reads a request from disk once while its entry stays, waiting beh
     const reads = async (count: number) => {
       for (let at = 0; at < count; at++) {
         const seen = readdir.mock.calls.length;
-        await ring(bound.directory);
+        await ringHost(host);
 
-        await until(
-          'the next inbox read',
-          () => readdir.mock.calls.length > seen,
-        );
+        // drain would also wait for the gated handler
+        while (host['reading']) await host['reading'];
+
+        assert.ok(readdir.mock.calls.length > seen);
       }
     };
 
@@ -737,21 +745,22 @@ test('the host reads a request from disk once while its entry stays, waiting beh
     );
 
     await ring(bound.directory);
-    await until('the blocking request', () => started.length === 1);
+    await within(entered.promise, 'the blocking request');
 
     await writeJson(
       join(bound.directory, 'inbox', `${waiting.id}.json`),
       waiting,
     );
 
-    await ring(bound.directory);
-    await until('the waiting request read', () => lookups().length > 0);
+    await reads(1);
+    assert.equal(lookups().length, 1);
     await reads(3);
     assert.deepEqual(started, [blocking.id]);
     gate.resolve();
-    await until('the waiting request', () => started.length === 2);
+    await host.drain();
+    assert.deepEqual(started, [blocking.id, waiting.id]);
 
-    await until('its reply', async () =>
+    assert.ok(
       (await files.readdir(join(bound.directory, 'replies'))).includes(
         `${waiting.id}.json`,
       ),

@@ -1,6 +1,6 @@
 import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { lstat } from 'node:fs/promises';
+import { lstat, mkdir } from 'node:fs/promises';
 import { dirname, relative, resolve } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import { joinStops, NativeStop, stopDeadline } from '../../agents/shutdown.js';
@@ -13,10 +13,12 @@ import {
   unlessExit1,
 } from '../repository/checkout-git.js';
 import { runCommand, streamCommand } from '../repository/command.js';
+import { repairHead } from '../coordination/coordination-state.js';
 import {
-  outgoingPatchBytes,
-  repairHead,
-} from '../coordination/coordination-state.js';
+  patchOptions,
+  remergeLog,
+  type RepairStaging,
+} from './repair-evidence.js';
 import type { ConflictReview } from '../repository/pr-repair.js';
 import type { PullRequest } from '../repository/pull-requests.js';
 import type { ReviewBatch } from './feedback-receipts.js';
@@ -566,82 +568,14 @@ function pipeInterrupted(error: unknown, signal: AbortSignal) {
   );
 }
 
-export const patchOptions = [
-  '--patch',
-  '--text',
-  '--no-ext-diff',
-  '--no-textconv',
-  '--no-color',
-  '--no-renames',
-  '--ignore-submodules=none',
-];
-
-export const repairHistory = [
-  'rev-list',
-  '--reverse',
-  '--first-parent',
-  '--parents',
-];
-
-export const repairDiff = [...patchOptions, '--no-relative', '--unified=0'];
-
-/** compare raw Git bytes locally. only the requester's screened text may reach a reviewer. */
-async function matchDiff(
+async function checkedHistory(
   root: string,
-  args: string[],
-  bytes: Buffer | undefined,
+  review: ConflictReview,
   signal: AbortSignal,
+  staging: RepairStaging,
+  limit: number,
 ) {
-  const { input, output, finished, close } = rawGit(
-    root,
-    ['diff', ...args],
-    signal,
-  );
-
-  input.end();
-
-  try {
-    let size = 0;
-
-    for await (const part of output) {
-      if (!bytes) {
-        size += part.length;
-
-        continue;
-      }
-
-      if (!bytes.subarray(0, part.length).equals(part))
-        throw new ExpandedReviewRefusal(
-          'The repair comparison does not match Git.',
-        );
-
-      bytes = bytes.subarray(part.length);
-    }
-
-    await finished;
-
-    if (!bytes && size <= outgoingPatchBytes)
-      throw new ExpandedReviewRefusal(
-        'A base-merge push must include --outgoing when the patch fits.',
-      );
-
-    return bytes;
-  } catch (error) {
-    if (pipeInterrupted(error, signal)) await finished;
-
-    throw error;
-  } finally {
-    await close();
-  }
-}
-
-/** the last merged commit. a repair starts with its merge, and a push can commit before it. */
-async function matchComparisons(
-  root: string,
-  { published, head, context, push }: ConflictReview,
-  outgoing: string | undefined,
-  signal: AbortSignal,
-) {
+  const { published, head, push } = review;
   const git = historyGit(root, signal);
 
   const invalid = () =>
@@ -651,7 +585,12 @@ async function matchComparisons(
         : 'The repair must start with a two-parent merge onto the published head.',
     );
 
-  if (!repairHead.safeParse(published).success) throw invalid();
+  if (
+    !repairHead.safeParse(published).success ||
+    !repairHead.safeParse(head).success ||
+    head.length !== published.length
+  )
+    throw invalid();
 
   // a push's published head is Witch's read of the pull request, which can name a commit pushed since the last fetch
   if ((await localCommit(git, published)) !== published)
@@ -659,48 +598,35 @@ async function matchComparisons(
       'The checkout does not have the published head.',
     );
 
-  const history = await git(...repairHistory, `${published}..${head}`, '--');
+  const rows = (
+    await git(
+      'rev-list',
+      '--reverse',
+      '--first-parent',
+      '--parents',
+      `${published}..${head}`,
+      '--',
+    )
+  ).split('\n');
+
   let previous = published;
   let base: string | undefined;
-  let lastMerge: string | undefined;
   const merged: string[] = [];
+  const commits = new Set<string>([published]);
 
-  let remaining: Buffer | undefined =
-    context === undefined ? undefined : Buffer.from(context);
-
-  const compare = async (role: string, from: string, to: string) => {
-    if (!remaining) return;
-
-    const header = Buffer.from(`${role} ${from} ${to}\n`);
-
-    if (!remaining.subarray(0, header.length).equals(header))
-      throw new ExpandedReviewRefusal(
-        'The repair comparison is missing or out of order.',
-      );
-
-    remaining = await matchDiff(
-      root,
-      [...repairDiff, from, to, '--'],
-      remaining.subarray(header.length),
-      signal,
-    );
-  };
-
-  for (const row of history.split('\n')) {
+  for (const row of rows) {
     const [commit, first, second, extra] = row.split(' ');
 
     if (!commit || first !== previous || extra || (!push && !base && !second))
       throw invalid();
 
-    if (previous !== published || outgoing === undefined)
-      await compare('first-parent', first, commit);
-
     if (second) {
       base = second;
-      lastMerge = commit;
       merged.push(second);
-      await compare('merged-base', second, commit);
+      commits.add(second);
     }
+
+    if (commit !== head) commits.add(commit);
 
     previous = commit;
   }
@@ -725,53 +651,48 @@ async function matchComparisons(
       );
   }
 
-  if (lastMerge !== head) await compare('latest-base', base, head);
+  const objects = await git(
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-path',
+    'objects',
+  );
 
-  if (remaining?.length)
-    throw new ExpandedReviewRefusal(
-      'The repair comparison contains unexpected data.',
-    );
+  const log = await remergeLog(staging, objects, review, rows, signal, limit);
 
-  if (outgoing !== undefined || push) {
-    const rest = await matchDiff(
-      root,
-      [...patchOptions, '--no-relative', published, head, '--'],
-      outgoing === undefined ? undefined : Buffer.from(outgoing),
-      signal,
-    );
-
-    if (rest?.length)
-      throw new ExpandedReviewRefusal(
-        'The outgoing repair patch does not match Git.',
-      );
-  }
-
-  return base;
+  return { base, log, commits };
 }
 
-/** checks the requester's comparisons and patch against Git, then a push's pull request against GitHub. */
-export async function checkRepairComparisons(
+/** a manual push can start from a newer GitHub read than the one that bound the review. */
+export async function repairEvidence(
   root: string,
   review: ConflictReview,
-  outgoing: string | undefined,
   signal: AbortSignal,
+  staging: RepairStaging,
+  limit: number,
 ) {
   const { published, push } = review;
 
-  const merged = await matchComparisons(root, review, outgoing, signal).catch(
-    (error: unknown) => {
-      if (!push || !(error instanceof ExpandedReviewRefusal)) throw error;
+  const { base, log, commits } = await checkedHistory(
+    root,
+    review,
+    signal,
+    staging,
+    limit,
+  ).catch((error: unknown) => {
+    if (!push || !(error instanceof ExpandedReviewRefusal)) throw error;
 
-      // the requester built its inputs from its own read of the remote head
-      throw new ExpandedReviewRefusal(
-        `${error.message} Witch compared from published head ${published}, its read of the pull request when the review was requested.`,
-      );
-    },
-  );
+    throw new ExpandedReviewRefusal(
+      `${error.message} Witch compared from published head ${published}, its read of the pull request when the review was requested.`,
+    );
+  });
 
-  const reason = await push?.confirm(merged, signal);
+  signal.throwIfAborted();
+  const reason = await push?.confirm(base, signal);
 
   if (reason) throw new ExpandedReviewRefusal(reason);
+
+  if (log !== undefined) return { published, head: review.head, log, commits };
 }
 
 export async function* gitRecords(
@@ -835,7 +756,7 @@ async function* treeEntries(
 
 export const regular = (mode: string) => /^100(?:644|755)$/.test(mode);
 
-/** pin the original repair targets and the regular files visible beside them in both passes. */
+/** pin the original repair targets and the regular files used by both mechanical checks. */
 export async function checkRepairTree(
   root: string,
   tip: string,
@@ -845,6 +766,7 @@ export async function checkRepairTree(
 ) {
   const entries = new Map<string, Entry>();
   const directories = new Set<string>();
+  let exact: Texts;
 
   try {
     for await (const [path, entry] of treeEntries(root, tip, signal)) {
@@ -860,7 +782,7 @@ export async function checkRepairTree(
         directories.add(dir);
     }
 
-    await checkTexts(root, entries, texts, signal);
+    exact = await checkTexts(root, entries, texts, signal);
   } catch (error) {
     // changed target bytes need a fresh review, not the spell fallback
     if (error instanceof CommittedTextMismatch) throw error;
@@ -868,8 +790,8 @@ export async function checkRepairTree(
     stagingFailure(error, signal, refused);
   }
 
-  // a check passes `failed` only before its pass's reviewers launch, so later read failures grant no spell fallback
-  return (failed?: () => void) => {
+  // only failures before reviewer launch qualify for the spell fallback
+  const references = (failed?: () => void) => {
     const account = contextBudget();
 
     return async (path: string, content: boolean) => {
@@ -893,6 +815,14 @@ export async function checkRepairTree(
       }).catch((error: unknown) => stagingFailure(error, signal, failed));
     };
   };
+
+  return { exact, entries, references };
+}
+
+export interface RepairHistory {
+  directory: string;
+  commits: ReadonlySet<string>;
+  tip: ReadonlyMap<string, Entry>;
 }
 
 /** stage raw regular blobs without checkout filters, archive attributes or links outside the commit. */
@@ -903,6 +833,7 @@ export async function stageCommit(
   signal: AbortSignal,
   source: CommitSource,
   track?: (finished: Promise<void>) => void,
+  history?: RepairHistory,
 ) {
   const write = await contextWriter(directory, source.kind, signal);
 
@@ -910,19 +841,73 @@ export async function stageCommit(
     root,
     signal,
     async (read) => {
-      for await (const [path, { oid, mode }] of treeEntries(
-        root,
-        tip,
-        signal,
-        track,
-        [],
-        source,
-      )) {
+      const files =
+        history?.tip ?? treeEntries(root, tip, signal, track, [], source);
+
+      for await (const [path, { oid, mode }] of files) {
         if (!regular(mode)) continue;
 
         const { size, bytes } = await read(oid, path);
         await write(path, size, bytes, mode === '100755');
       }
+
+      if (!history) return;
+
+      // reserve a directory outside the tip, including on case-insensitive volumes
+      const { directory: folder, commits, tip: current } = history;
+      await mkdir(resolve(directory, folder), { mode: 0o700 });
+      const blobs = new Map<string, string>();
+      const pieces: string[] = [];
+      const account = contextBudget();
+      let total = 0;
+
+      const append = (text: string) => {
+        const size = Buffer.byteLength(text);
+        account(size);
+        total += size;
+        pieces.push(text);
+      };
+
+      for (const commit of commits) {
+        append(`${pieces.length ? ',' : '{'}"${commit}":[`);
+        const absent = new Set(current.keys());
+        let comma = '';
+
+        const record = (path: string, mode: string | null, blob?: string) => {
+          append(comma + JSON.stringify([path, mode, blob]));
+          comma = ',';
+        };
+
+        for await (const [path, { mode, oid }] of treeEntries(
+          root,
+          commit,
+          signal,
+          track,
+        )) {
+          absent.delete(path);
+          const prepared = current.get(path);
+
+          if (prepared?.oid === oid && prepared.mode === mode) continue;
+
+          let blob = blobs.get(oid);
+
+          if (regular(mode) && !blob) {
+            blob = String(blobs.size + 1);
+            const { size, bytes } = await read(oid, path);
+            await write(`${folder}/${blob}`, size, bytes, false);
+            blobs.set(oid, blob);
+          }
+
+          record(path, mode, regular(mode) ? blob : undefined);
+        }
+
+        for (const path of absent) record(path, null);
+
+        append(']');
+      }
+
+      append('}');
+      await write(`${folder}/index.json`, total, pieces.join(''), false);
     },
     track,
     source,

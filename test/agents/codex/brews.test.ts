@@ -10,6 +10,7 @@ import {
   fixture,
   close,
   controlledFixture,
+  stopCommands,
   commandFrame,
   turnFrame,
 } from '../../fixtures/codex-adapter.js';
@@ -388,6 +389,98 @@ test("a child's late command completion ends only its own brew", async () => {
     await close(f.session, f.cwd);
   }
 });
+
+test('unloading a child stops only its brews and discards pending terminal discovery', async (t) => {
+  const f = await controlledFixture();
+  t.onTestFinished(() => close(f.session, f.cwd));
+  const threadId = 'child';
+
+  const status = (type: string) => ({
+    method: 'thread/status/changed',
+    params: { threadId, status: { type } },
+  });
+
+  await f.emit(
+    turnFrame('one', 'inProgress', threadId),
+    commandFrame('same', 'one', threadId),
+    turnFrame('one', 'completed', threadId),
+    turnFrame('other', 'inProgress', 'sibling'),
+    commandFrame('same', 'other', 'sibling'),
+    turnFrame('other', 'completed', 'sibling'),
+  );
+
+  await f.reply(1, { result: terminals(['same', 'child command']) });
+  await f.reply(2, { result: terminals(['same', 'sibling command']) });
+
+  await f.emit(
+    turnFrame('two', 'inProgress', threadId),
+    commandFrame('pending', 'two', threadId),
+    status('idle'),
+    turnFrame('two', 'completed', threadId),
+  );
+
+  await f.written('list-3.json');
+  assert.equal(f.commands().length, 2);
+  await f.emit(status('notLoaded'));
+  await f.reply(3, { result: terminals(['pending', 'late command']) });
+
+  await f.emit(
+    commandFrame('same', 'one', threadId, 'failed', 7),
+    commandFrame('same', 'other', 'sibling', 'completed'),
+  );
+
+  assert.deepEqual(
+    f.commands().map(({ id, status }) => [id, status]),
+    [
+      ['child/same', 'running'],
+      ['sibling/same', 'running'],
+      ['child/same', 'stopped'],
+      ['sibling/same', 'completed'],
+    ],
+  );
+
+  assert.equal(f.session.backgroundActive, false);
+});
+
+for (const stopped of [false, true])
+  test(`a child unload confirms a switching brew's shutdown ${stopped ? 'after' : 'before'} the command registry stops`, async (t) => {
+    const f = await controlledFixture();
+    t.onTestFinished(() => close(f.session, f.cwd));
+    const threadId = 'child';
+
+    await f.emit(
+      turnFrame('one', 'inProgress', threadId),
+      commandFrame('build', 'one', threadId),
+      turnFrame('one', 'completed', threadId),
+    );
+
+    const result = terminals(['build', 'child build']);
+    await f.reply(1, { result });
+    const [brew] = f.commands();
+    assert.ok(brew);
+    const commands = f.session.commands!;
+
+    commands.switching = (id, startedAt) =>
+      id === brew.id && startedAt === brew.startedAt;
+
+    const closing = f.session.close();
+    await f.written('list-2.json');
+
+    if (stopped) stopCommands(f.session);
+
+    await f.emit({
+      method: 'thread/status/changed',
+      params: { threadId, status: { type: 'notLoaded' } },
+    });
+
+    await writeMarker(f.cwd, 'list-reply-2.json', { result });
+    await closing;
+    assert.equal(commands.terminated?.(brew.id, brew.startedAt), true);
+
+    await assert.rejects(access(join(f.cwd, 'terminated.jsonl')), {
+      code: 'ENOENT',
+    });
+  });
 
 test('terminal discovery failure preserves the turn and retries at the next turn end', async () => {
   const f = await controlledFixture();

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { setImmediate } from 'node:timers';
 import { test, vi, type MockInstance } from 'vitest';
 import { TurnGate } from '../../fixtures/agent.js';
@@ -17,7 +17,7 @@ import {
 } from '../../fixtures/coordinator-exhaustion.js';
 import { setup } from '../../fixtures/review-exhaustion.js';
 import { follow, settled } from '../../fixtures/review-harness.js';
-import { until, within } from '../../fixtures/within.js';
+import { onChange, until, within } from '../../fixtures/within.js';
 import {
   lateReading,
   readingPoll,
@@ -49,6 +49,58 @@ function onlyClaudeHasRoom(claude: FixtureAgent, codex: FixtureAgent) {
 
   codex.accountRead = reading(100);
 }
+
+test('a joined compact retries on the fallback model before the held prompt', async (t) => {
+  const { coordinator, claude } = await exhaustion(onlyClaudeHasRoom);
+  const gate = new TurnGate();
+
+  try {
+    await coordinator.selectModel({
+      agent: 'claude',
+      id: 'claude-fable-5-2',
+      effort: 'medium',
+    });
+
+    liveReading(claude, 10);
+    const { session } = claude.sessions.at(-1)!;
+    const compactions: string[] = [];
+    const compact = session.compact.bind(session);
+
+    vi.spyOn(session, 'compact').mockImplementation(async (...args) => {
+      compactions.push(session.info.model!);
+
+      return compact(...args);
+    });
+
+    vi.spyOn(session, 'contextUsage')
+      .mockResolvedValueOnce(90)
+      .mockResolvedValue(0);
+
+    claude.exhaustCompaction = true;
+    claude.gate = gate;
+    const sending = coordinator.send('Migrate');
+    await gate.entered;
+    const joined = coordinator.compact();
+    gate.open();
+    await sending;
+    assert.equal(await joined, true);
+
+    await onChange(
+      coordinator.subscribe,
+      () =>
+        prompts(claude).includes('Migrate') &&
+        coordinator.snapshot.phase === 'idle',
+      t.signal,
+    );
+
+    assert.equal(claude.sessions.at(-1)!.session, session);
+    assert.deepEqual(compactions, ['claude-fable-5-2', 'claude-opus-5-5']);
+    assert.equal(prompts(claude).filter((p) => p === 'Migrate').length, 1);
+  } finally {
+    gate.open();
+    await coordinator.close();
+  }
+});
 
 test('a model limit with no other runtime continues on another model of the session before queued input', async () => {
   const { coordinator, claude, codex } = await exhaustion(onlyClaudeHasRoom);
@@ -820,7 +872,7 @@ test('a 1M conversation keeps its window on the model it falls back to', async (
 });
 
 test('a model limit during background work continues in the same session and accepts the notes it writes', async () => {
-  const { coordinator, claude, codex, store } =
+  const { coordinator, memory, claude, codex, store } =
     await exhaustion(onlyClaudeHasRoom);
 
   try {
@@ -852,7 +904,23 @@ test('a model limit during background work continues in the same session and acc
 
     assert.deepEqual(prompts(claude), ['Review schema changes', continued]);
     assert.equal(codex.inputs.length, 0);
-    assert.equal(coordinator.snapshot.recovery, undefined);
+
+    assert.equal(
+      await memory.read(
+        'main',
+        relative(
+          coordinator['workspace']!.root,
+          join(options.memoryDirectories[1]!, 'notes.md'),
+        ),
+      ),
+      'keep the unique index',
+    );
+
+    assert.ok(
+      !coordinator.snapshot.items.some(({ text }) =>
+        text.includes('Using accepted memory.'),
+      ),
+    );
 
     assert.equal(
       (await store.records()).records.find(

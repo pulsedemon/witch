@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { access, chmod, mkdir, readFile } from 'node:fs/promises';
+import { access, chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, test, vi } from 'vitest';
 import stripAnsi from 'strip-ansi';
@@ -952,9 +952,10 @@ test('close releases the conversation when its disconnect throws', async () => {
 });
 
 test('close rejects with a publish failure and still closes the session and the conversation', async () => {
-  const { coordinator, a, hook, store } = await integrationFixture();
-  a.interruptNext = true;
-  await coordinator.send('remember-port');
+  const { coordinator, a, hook, store, workspace } = await integrationFixture();
+  await coordinator.send('Start');
+  await writeFile(join(workspace().root, 'global/accepted.md'), 'accepted');
+  await workspace().commit('accepted');
   const id = coordinator.snapshot.conversation!.id;
   let attempted = false;
 
@@ -966,9 +967,7 @@ test('close rejects with a publish failure and still closes the session and the 
     return { stdout: Buffer.alloc(0), stderr: 'cannot publish', code: 1 };
   };
 
-  const recovering = coordinator.recoverMemory('accept');
   await assert.rejects(coordinator.close(), /cannot publish/);
-  await recovering.catch(() => {});
   assert.equal(attempted, true);
   assert.equal(a.sessions.at(-1)!.session.closed, true);
   await (await store.claim(id)).close();

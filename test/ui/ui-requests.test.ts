@@ -1174,35 +1174,6 @@ test('Ctrl+C follows the live owner before a replayed approval redraws', async (
   }
 });
 
-test('a replayed request blocks memory decisions before recovery redraws', async () => {
-  const { app, coordinator, calls } = fake({
-    phase: 'recovery',
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      paths: [],
-      diff: 'New file: x',
-      root: '/m',
-    },
-  });
-
-  const ui = await mount(
-    createElement(App, { coordinator: app, onExit: () => {} }),
-  );
-
-  try {
-    await advance(500);
-    coordinator.publish({ requests: [{ ...approval, replayed: true }] });
-    assert.match(ui.text(), /a ACCEPT/);
-    await write(ui, 'a');
-    assert.deepEqual(calls, []);
-    await advance(100);
-    assert.ok(ui.text().includes(approval.title));
-  } finally {
-    await change(ui.unmount);
-  }
-});
-
 test('Ctrl+C exits while closing with a visible request', async () => {
   const { app, calls } = fake({ phase: 'closing', requests: [approval] });
   let exits = 0;
@@ -1316,7 +1287,8 @@ test.each([
   async (changeTo) => {
     const request = {
       ...approval,
-      ...(changeTo !== 'managed replacement' && { instance: 'shown' }),
+      ...(changeTo !== 'managed replacement' &&
+        changeTo !== 'ordinary replacement' && { instance: 'shown' }),
       declineFirst: true,
     };
 

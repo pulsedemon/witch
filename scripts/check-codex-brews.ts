@@ -263,6 +263,80 @@ async function runScenario(version: 'v1' | 'v2'): Promise<void> {
     );
   };
 
+  const checkTransitions = () => {
+    for (const name of names) {
+      const first = origin(name);
+
+      const ends = commandItems('item/completed').filter(
+        (entry) => entry.value.threadId === first.threadId,
+      );
+
+      const updates = commands().filter(
+        (entry) => entry.value.id === brewId(name),
+      );
+
+      const unloaded =
+        name === 'gamma' &&
+        frames('thread/status/changed').some(({ order, value }) => {
+          const { threadId, status } = object.parse(value.message.params);
+
+          return (
+            threadId === first.threadId &&
+            object.parse(status).type === 'notLoaded' &&
+            order > updates[0]!.order &&
+            order < updates[1]!.order &&
+            (!ends.length || order < ends[0]!.order)
+          );
+        });
+
+      if (!unloaded || ends.length) {
+        assert.equal(ends.length, 1, `${name}: one native command end`);
+        const end = ends[0]!.value;
+
+        assert.equal(
+          end.turnId,
+          first.turnId,
+          `${name}: original turn owns completion`,
+        );
+
+        assert.ok(['completed', 'failed'].includes(end.item.status));
+
+        if (name !== 'gamma') {
+          assert.equal(
+            end.item.status,
+            name === 'alpha' ? 'completed' : 'failed',
+          );
+
+          assert.equal(end.item.exitCode, name === 'alpha' ? 0 : 7);
+
+          assert.match(
+            end.item.aggregatedOutput ?? '',
+            new RegExp(`${name}-finished`),
+          );
+        }
+      }
+
+      const expected = unloaded ? 'stopped' : ends[0]!.value.item.status;
+
+      assert.deepEqual(
+        updates.map((entry) => entry.value.status),
+        ['running', expected],
+      );
+
+      const rows = brewRows().filter((item) =>
+        item.title?.includes(`/${name}.pid`),
+      );
+
+      assert.deepEqual(
+        rows.map((item) => item.title),
+        [
+          `Brew started  ${descriptions.get(name)}`,
+          `Brew ${expected}  ${descriptions.get(name)}`,
+        ],
+      );
+    }
+  };
+
   const sendResponse = (response: ServerResponse, item: unknown): void => {
     const id = `response-${++responseId}`;
     model.push(observe({ response: streamResponse(response, id, item) }));
@@ -618,7 +692,6 @@ model_provider = "fixture"
 approval_policy = "never"
 sandbox_mode = "workspace-write"
 [features]
-multi_agent = true
 multi_agent_v2 = ${version === 'v2'}
 [agents]
 max_concurrent_threads_per_session = 3
@@ -908,65 +981,13 @@ supports_websockets = false
 
     assert.equal(turnEnded(betaLater.threadId, betaLater.turn.id), undefined);
     listed();
+    checkTransitions();
 
-    for (const name of names) {
-      const first = origin(name);
-
-      const ends = commandItems('item/completed').filter(
-        (entry) => entry.value.threadId === first.threadId,
-      );
-
-      assert.equal(ends.length, 1, `${name}: one native command end`);
-      const end = ends[0]!.value;
-
-      assert.equal(
-        end.turnId,
-        first.turnId,
-        `${name}: original turn owns completion`,
-      );
-
-      assert.ok(['completed', 'failed'].includes(end.item.status));
-
-      if (name !== 'gamma') {
-        assert.equal(end.item.exitCode, name === 'alpha' ? 0 : 7);
-
-        assert.match(
-          end.item.aggregatedOutput ?? '',
-          new RegExp(`${name}-finished`),
-        );
-      }
-
-      const expected =
-        name === 'gamma'
-          ? end.item.status
-          : name === 'alpha'
-            ? 'completed'
-            : 'failed';
-
-      assert.deepEqual(
-        commands()
-          .filter((entry) => entry.value.id === brewId(name))
-          .map((entry) => entry.value.status),
-        ['running', expected],
-      );
-
-      const rows = brewRows().filter((item) =>
-        item.title?.includes(`/${name}.pid`),
-      );
-
-      assert.deepEqual(
-        rows.map((item) => item.title),
-        [
-          `Brew started  ${descriptions.get(name)}`,
-          `Brew ${expected}  ${descriptions.get(name)}`,
-        ],
-      );
-
+    for (const name of names)
       await until(
         `${name}: worker gone`,
         async () => !(await runs(workerIdentity(name))),
       );
-    }
 
     releaseModel('alpha-follow');
     releaseModel('beta-follow');
@@ -980,7 +1001,6 @@ supports_websockets = false
 
     assert.equal(commands().length, 6);
     assert.equal(brewRows().length, 6);
-    checks.push('failure and exact transitions');
   } catch (cause) {
     fail(cause);
   } finally {
@@ -1026,6 +1046,12 @@ supports_websockets = false
 
     await cleanup('Native exit', async () => {
       await within('Native exit', childClosed ?? Promise.resolve(), 5000);
+
+      // a completion can arrive after the unload already stopped the brew.
+      if (!error) {
+        checkTransitions();
+        checks.push('failure and exact transitions');
+      }
     });
 
     for (const [name, identity] of workers)

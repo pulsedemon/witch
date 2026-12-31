@@ -78,12 +78,7 @@ test('snapshot updates reuse composer wrapping while edits and resize update it'
   }
 });
 
-test('recovery snapshots and scrolling reuse wrapping while changed diffs and width update it', async () => {
-  const diff = Array.from({ length: 80 }, (_, i) => `recovery-line ${i}`).join(
-    '\n',
-  );
-
-  const changed = diff.replaceAll('recovery-line', 'updated-line');
+test('page movement starts from the visible top after content shrinks', async () => {
   const normalize = String.prototype.normalize;
   let wraps = 0;
 
@@ -91,23 +86,26 @@ test('recovery snapshots and scrolling reuse wrapping while changed diffs and wi
     this: string,
     form?: string,
   ) {
-    if (this === diff || this === changed) wraps++;
+    if (
+      this.includes('long 59\nlong 60') ||
+      this.includes('short 24\nshort 25')
+    )
+      wraps++;
 
     return normalize.call(this, form);
   });
 
-  const recovery = {
-    kind: 'pending' as const,
-    identity: 'shown',
-    paths: [],
-    diff,
-    root: '/memory',
-  };
+  const approval = (label: string, count: number) => ({
+    kind: 'approval' as const,
+    id: 'reading',
+    title: 'Approval required',
+    detail: Array.from({ length: count }, (_, i) => `${label} ${i + 1}`).join(
+      '\n',
+    ),
+  });
 
-  const { app, coordinator } = fake({
-    phase: 'recovery',
-    recovery,
-    error: 'snapshot initial',
+  const { app, coordinator, calls } = fake({
+    requests: [approval('long', 60)],
   });
 
   const updatePeers = peerUpdates(coordinator);
@@ -117,8 +115,8 @@ test('recovery snapshots and scrolling reuse wrapping while changed diffs and wi
     createElement(
       Profiler,
       {
-        id: 'recovery',
-        onRender() {
+        id: 'approval',
+        onRender: () => {
           commits++;
         },
       },
@@ -128,73 +126,42 @@ test('recovery snapshots and scrolling reuse wrapping while changed diffs and wi
     24,
   );
 
-  try {
-    await until('recovery page', () => ui.text().includes('recovery-line 0'));
-    assert.ok(wraps > 0);
-    const before = wraps;
-    coordinator.publish({ error: 'snapshot changed' });
-
-    await until('snapshot render', () =>
-      ui.text().includes('snapshot changed'),
-    );
-
-    assert.equal(wraps, before);
-    const beforePeer = commits;
-    updatePeers('peer update');
-    await until('peer render', () => commits > beforePeer);
-    assert.equal(wraps, before);
-    ui.stdin.write('\u001b[6~');
-    await until('scrolled page', () => !ui.text().includes('recovery-line 0'));
-    assert.equal(wraps, before);
-    assert.ok(ui.text().includes('recovery-line 15'));
-    coordinator.publish({ recovery: { ...recovery, diff: changed } });
-    await until('updated page', () => ui.text().includes('updated-line 15'));
-    assert.ok(wraps > before);
-    const beforeResize = wraps;
-    ui.resize(60);
-    await until('resized page', () => wraps > beforeResize);
-    assert.ok(ui.text().includes('updated-line 15'));
-  } finally {
-    ui.unmount();
-  }
-});
-
-test('page movement starts from the visible top after content shrinks', async () => {
-  const recovery = (label: string, count: number) => ({
-    kind: 'pending' as const,
-    identity: 'shown',
-    paths: [],
-    root: '/memory',
-    diff: Array.from({ length: count }, (_, i) => `+${label} ${i + 1}`).join(
-      '\n',
-    ),
-  });
-
-  const { app, coordinator, calls } = fake({
-    phase: 'recovery',
-    recovery: recovery('long', 60),
-  });
-
-  const ui = show(
-    createElement(App, { coordinator: app, onExit() {} }),
-    100,
-    24,
-  );
-
   const first = (label: string) =>
     Number(new RegExp(`${label} (\\d+)`).exec(ui.text())?.[1]);
 
   try {
-    await until('initial recovery', () => first('long') === 1);
-    ui.stdin.write('\u001b[6~'.repeat(4));
-    await until('last page', () => first('long') === 45);
-    coordinator.publish({ recovery: recovery('short', 25) });
-    await until('clamped short page', () => first('short') === 10);
+    await until('initial approval', () => first('long') === 1);
+    assert.ok(wraps > 0);
+    const beforeWrap = wraps;
+    const beforeSnapshot = commits;
+    coordinator.publish({ usage: {} });
+    await until('snapshot render', () => commits > beforeSnapshot);
+    assert.equal(wraps, beforeWrap);
+    const beforePeer = commits;
+    updatePeers('peer update');
+    await until('peer render', () => commits > beforePeer);
+    assert.equal(wraps, beforeWrap);
+
+    for (let page = 0; page < 3; page++) {
+      const before = first('long');
+      ui.stdin.write('\u001b[6~');
+      await until('next page', () => first('long') > before);
+    }
+
+    assert.ok(first('long') > 25);
+    assert.equal(wraps, beforeWrap);
+    coordinator.publish({ requests: [approval('short', 25)] });
+    await until('clamped short page', () => ui.text().includes('short 25'));
+    assert.ok(wraps > beforeWrap);
+    const clamped = first('short');
     ui.stdin.write(wheelUp.repeat(2));
-    await until('two rows up', () => first('short') === 8);
-    ui.stdin.write('\u001b[A');
-    await until('one row up', () => first('short') === 7);
+    await until('two rows up', () => first('short') === clamped - 2);
+    ui.stdin.write(wheelUp);
+    await until('one row up', () => first('short') === clamped - 3);
     assert.deepEqual(calls, []);
+    const beforeResize = wraps;
+    ui.resize(70);
+    await until('resized approval wraps again', () => wraps > beforeResize);
   } finally {
     ui.unmount();
   }
@@ -202,14 +169,14 @@ test('page movement starts from the visible top after content shrinks', async ()
 
 test('page key releases do not scroll', async () => {
   const { app } = fake({
-    phase: 'recovery',
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      paths: [],
-      root: '/memory',
-      diff: Array.from({ length: 60 }, (_, i) => `+row ${i + 1}`).join('\n'),
-    },
+    requests: [
+      {
+        kind: 'approval',
+        id: 'reading',
+        title: 'Approval required',
+        detail: Array.from({ length: 60 }, (_, i) => `row ${i + 1}`).join('\n'),
+      },
+    ],
   });
 
   const ui = show(
@@ -225,12 +192,12 @@ test('page key releases do not scroll', async () => {
     ui.stdin.write('\u001b[6;1:1~\u001b[6;1:3~');
     await until('page press', () => first() !== 1);
     await settle();
-    assert.equal(first(), 17);
-    ui.stdin.write('\u001b[1;1:3A');
-    ui.stdin.write('\u001b[A');
-    await until('one row up', () => first() === 16);
+    assert.equal(first(), 12);
+    ui.stdin.write('\u001b[5;1:3~');
     await settle();
-    assert.equal(first(), 16);
+    assert.equal(first(), 12);
+    ui.stdin.write('\u001b[5~');
+    await until('page up press', () => first() === 1);
   } finally {
     ui.unmount();
   }

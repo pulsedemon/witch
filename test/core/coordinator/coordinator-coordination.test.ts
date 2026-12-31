@@ -1108,7 +1108,7 @@ for (const name of ['claude', 'codex'] as const) {
             },
           ]);
 
-          await within(turn, 5000, 'Codex main reply');
+          await within(turn, 'Codex main reply');
           assert.ok(coordinator.snapshot.completedTurn);
         }
 
@@ -1124,10 +1124,9 @@ for (const name of ['claude', 'codex'] as const) {
         assert.equal(coordinator.pentacle.active, true);
         const closed = once(child!, 'close');
         assert.equal(child!.kill('SIGKILL'), true);
-        await within(closed, 3000, 'fixture exit');
-        await within(turn, 5000, 'settled Witch turn');
+        await within(closed, 'fixture exit');
+        await within(turn, 'settled Witch turn');
         assert.equal(coordinator.snapshot.phase, 'idle');
-        assert.equal(coordinator.snapshot.recovery, undefined);
 
         assert.deepEqual(
           coordinator.snapshot.subagents.map(({ status }) => status),
@@ -1263,7 +1262,7 @@ test('coordination context stays before the exact user request and raw steered s
   const sending = a.coordinator.send('Start');
 
   try {
-    await within(gate.entered, 5000, 'held turn');
+    await within(gate.entered, 'held turn');
     a.a.replied = true;
     await a.coordinator.send(input);
     assert.deepEqual(a.a.steers, ['/review alpha\n  beta with spaces']);

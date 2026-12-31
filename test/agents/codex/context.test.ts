@@ -234,7 +234,7 @@ test('Codex inserts complete context before the exact user request', async () =>
   try {
     const prompt = '  review target 17\nonly the selected files  ';
     const report = `first ${'🌒'.repeat(1300)} last`;
-    const context = `context 29\n${'é'.repeat(5000)}\ncontext 41`;
+    const context = `context 29\n${'é'.repeat(5000)}\n\nPending task context from claude:\nquoted example\n\ncontext 41`;
     await writeMarker(cwd, 'release');
 
     const sending = session.send(prompt, {
@@ -282,6 +282,66 @@ test('Codex inserts complete context before the exact user request', async () =>
     assert.equal(await readFile(join(cwd, 'approved.txt'), 'utf8'), 'approved');
   } finally {
     await writeMarker(cwd, 'release-context');
+    await close(session, cwd);
+  }
+});
+
+test('Codex keeps the refreshed capacity handoff in its own history item', async () => {
+  const { session, cwd } = await fixture((event) => {
+    if (event.type === 'request')
+      session.respond(event.request.id, { decision: 'accept' });
+  });
+
+  try {
+    await writeMarker(cwd, 'release');
+    const prefix = '🌒'.repeat(30_000);
+
+    const handoff =
+      'Pending task context from claude:\nUser: Open the PR and enable auto merge.';
+
+    const suffix = 'Coordination\n\nReport instructions';
+    const prompt = 'Continue after review.';
+    let refreshed = false;
+
+    const result = await session.send(prompt, {
+      context: 'Before compaction',
+      refreshContext() {
+        if (refreshed) return;
+
+        refreshed = true;
+
+        return Promise.resolve([prefix, handoff, suffix].join('\n\n'));
+      },
+      handoffRange() {
+        if (!refreshed) return;
+
+        const start = prefix.length + 2;
+
+        return { start, end: start + handoff.length };
+      },
+    });
+
+    assert.equal(result.status, 'completed');
+
+    const injection = JSON.parse(
+      await readFile(join(cwd, 'context.json'), 'utf8'),
+    );
+
+    assert.deepEqual(
+      injection.items,
+      [prefix, handoff, suffix].map((text) => ({
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text }],
+      })),
+    );
+
+    const start = JSON.parse(await readFile(join(cwd, 'prompt.json'), 'utf8'));
+
+    assert.deepEqual(start.params.input, [
+      { type: 'text', text: prompt, text_elements: [] },
+    ]);
+  } finally {
     await close(session, cwd);
   }
 });

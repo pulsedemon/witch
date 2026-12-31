@@ -4,15 +4,23 @@ import type {
   HookCallback,
   HookCallbackMatcher,
   HookJSONOutput,
+  Options,
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { unlessGone } from '../../persistence/json.js';
+import { launchesPlanReview, planReviewPrefix } from '../familiar-report.js';
 import type { ReviewHold, SessionOptions } from '../types.js';
 import { memoryWarnings, toolTarget } from './memory-warnings.js';
+import { reviewIssues } from './review-issues.js';
 import { pendingInput } from './turn.js';
 import type { Turn } from './turn.js';
 
 const background = z.object({ run_in_background: z.literal(true) });
+const shell = z.object({ command: z.string() });
+
+/** the one launch a review hold admits, named so a correction can retry a refused one in that form. */
+export const planReviewForm = ({ names }: ReviewHold) =>
+  `A /review is reading ${names.join(', ')}. A plan reviewer launches now only as the familiar prefix exactly as given followed only by plan-review options, from the current directory, with no cd, assignment, redirect, stdin or chaining.`;
 
 /** stop at a dangling link so a new note can't inherit permission from the link's parent. */
 async function destination(path: string): Promise<string | undefined> {
@@ -80,6 +88,7 @@ export function reviewHold(
   checkoutReady?: SessionOptions['checkoutReady'],
   memorySettling?: SessionOptions['memorySettling'],
   memoryDirectories: readonly string[] = [],
+  familiarPrefix?: string,
 ): { tool: HookCallback; skillShell: HookCallback } {
   const busy =
     'Witch is updating this checkout. Wait for it to finish before using tools.';
@@ -91,10 +100,15 @@ export function reviewHold(
     `A /review is reading ${names.join(', ')}. Edits to those files and every shell command are refused until it ends. Leave the files and the checked-out commit as they are, and take this work up again on a later prompt.`;
 
   const reading =
-    'While /review runs, this turn can read, answer, and edit memory. Edits outside memory and every shell command are refused until it ends. Take this work up again on a later prompt.';
+    'While /review runs, this turn can read, answer, and edit memory. Edits outside memory and every shell command are refused until it ends. Use mcp__witch_review_issues__issue for its supported actions. Defer other commands and edits until the review ends.';
 
-  const foreground = ({ names }: ReviewHold) =>
-    `Run this command in the foreground. A /review reads ${names.join(', ')} again when this turn ends, and a command still running then could change them.`;
+  const backgroundRefusal = (hold: ReviewHold) => {
+    const launches = familiarPrefix
+      ? `${planReviewForm(hold)} Defer other familiars until /review ends.`
+      : 'Defer all familiars until /review ends.';
+
+    return `${launches} Run ordinary commands in the foreground. The review reads ${hold.names.join(', ')} again when this turn ends, and a command still running then could change them.`;
+  };
 
   const refusal = async (
     name: string,
@@ -154,9 +168,16 @@ export function reviewHold(
 
     if (hold.prompt) return reading;
 
-    return name === 'Monitor' || background.safeParse(input).success
-      ? foreground(hold)
-      : undefined;
+    if (name === 'Monitor') return backgroundRefusal(hold);
+
+    if (!background.safeParse(input).success) return undefined;
+
+    const command =
+      (name === 'Bash' && shell.safeParse(input).data?.command) || '';
+
+    if (launchesPlanReview(command, familiarPrefix)) return undefined;
+
+    return backgroundRefusal(hold);
   };
 
   const deny = (
@@ -226,51 +247,6 @@ export function reviewHold(
   };
 }
 
-/**
- * refuses one call of the main agent for each preview of a pending memory recovery, with what to do meanwhile: a run
- * Claude Code starts on its own reads no prompt of Witch's, and a refusal is the answer it can't miss. a preview
- * rebuilt unchanged keeps its key and is not told again.
- */
-function recoveryTold(
-  guard: HookCallback | undefined,
-  pending: NonNullable<SessionOptions['memoryRecovery']>,
-): HookCallback {
-  let told: object | undefined;
-
-  return async (input, id, options) => {
-    const answer = (await guard?.(input, id, options)) ?? {};
-    const waiting = pending();
-
-    if (
-      input.agent_id !== undefined ||
-      options.signal.aborted ||
-      !waiting ||
-      waiting.key === told
-    )
-      return answer;
-
-    told = waiting.key;
-
-    const inner =
-      'hookSpecificOutput' in answer &&
-      answer.hookSpecificOutput?.hookEventName === 'PreToolUse'
-        ? answer.hookSpecificOutput
-        : undefined;
-
-    return {
-      hookSpecificOutput: {
-        ...inner,
-        hookEventName: 'PreToolUse',
-        permissionDecision: 'deny',
-        permissionDecisionReason:
-          inner?.permissionDecision === 'deny'
-            ? `${inner.permissionDecisionReason}\n\n${waiting.notice}`
-            : `${waiting.notice} Witch refused this call once to tell you. Repeat it if it still applies.`,
-      },
-    };
-  };
-}
-
 /** memory settlement, checkout access and the review hold are checked before spending a memory warning. */
 export function toolGuards(
   options: Pick<
@@ -278,8 +254,8 @@ export function toolGuards(
     | 'reviewHold'
     | 'checkoutReady'
     | 'memorySettling'
-    | 'memoryRecovery'
     | 'memoryDirectories'
+    | 'commandPrefixes'
     | 'cwd'
   >,
   turnOpen: () => boolean,
@@ -297,16 +273,57 @@ export function toolGuards(
       options.checkoutReady,
       options.memorySettling,
       options.memoryDirectories,
+      planReviewPrefix(options.commandPrefixes?.familiar, options.cwd),
     );
 
-  const inner = hold?.tool ?? warnings;
-
-  const guard = options.memoryRecovery
-    ? recoveryTold(inner, options.memoryRecovery)
-    : inner;
+  const guard = hold?.tool ?? warnings;
 
   return {
     PreToolUse: [...first, ...(guard ? [{ hooks: [guard] }] : [])],
     ...(hold && { PreSkillShellCommand: [{ hooks: [hold.skillShell] }] }),
+  };
+}
+
+export function interactiveTools(
+  options: SessionOptions,
+  owned: () => Turn | undefined,
+  effort: (
+    agent: string,
+    level: NonNullable<Parameters<HookCallback>[0]['effort']>['level'],
+  ) => void,
+  signal: AbortSignal,
+  contextHooks: Options['hooks'],
+): Pick<Options, 'hooks' | 'mcpServers'> {
+  if (options.answer) return {};
+
+  // task hooks carry the task id and effort. a post-tool hook would keep tools from detaching.
+  const report: HookCallbackMatcher[] = [
+    {
+      hooks: [
+        async ({ agent_id, effort: reported }) => {
+          if (agent_id && reported) effort(agent_id, reported.level);
+
+          return {};
+        },
+      ],
+    },
+  ];
+
+  const issueServer =
+    options.reviewHold &&
+    reviewIssues(() => {
+      const turn = owned();
+
+      return () =>
+        !!turn && owned() === turn && !!options.reviewHold?.()?.prompt;
+    }, signal);
+
+  return {
+    hooks: {
+      ...(options.automaticCompaction && contextHooks),
+      ...toolGuards(options, () => !!owned(), report),
+      SubagentStop: report,
+    },
+    ...(issueServer && { mcpServers: { witch_review_issues: issueServer } }),
   };
 }

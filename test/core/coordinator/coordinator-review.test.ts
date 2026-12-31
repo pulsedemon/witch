@@ -293,7 +293,7 @@ test('a correction turn is Witch-authored and the findings reach the agent only 
   ]);
 });
 
-test('a final correction that removes a target the checks skip fails the review', async (t) => {
+test('a final correction that removes a target the checks skip stops the review', async (t) => {
   const h = await harness(t);
 
   const finding = {
@@ -314,8 +314,15 @@ test('a final correction that removes a target the checks skip fails the review'
       : {};
 
   h.corrections.push(() => rm(join(h.cwd, 'plan.ts')));
-  await assert.rejects(h.coordinator.review('plan.ts'), { code: 'ENOENT' });
+  assert.equal(await h.coordinator.review('plan.ts'), false);
   assert.equal(h.correctionPrompts().length, 1);
+
+  assert.ok(
+    h.notice(
+      'Review stopped: review targets went missing during the correction',
+    ),
+  );
+
   assert.ok(!h.notice('Review finished'), h.notices().join('\n'));
 });
 
@@ -841,11 +848,11 @@ test('Escape before any reviewer registers aborts the wrappers with the native s
   const held = Promise.withResolvers<void>();
   h.state.hold = held.promise;
   const reviewing = h.coordinator.review('plan.md');
-  await until('the reviewers', () => h.rounds.length === 1, 500);
+  await until('the reviewers', () => h.rounds.length === 1);
   const deadline = performance.now() + 2000;
   const interrupting = h.coordinator.interrupt({ deadline });
   const { signal } = h.rounds[0]!;
-  await until('the abort', () => signal.aborted, 500);
+  await until('the abort', () => signal.aborted);
   assert.ok(signal.reason instanceof NativeStop);
   assert.equal(signal.reason.options.deadline, deadline);
   held.resolve();
@@ -860,10 +867,10 @@ test('a review refused while another runs leaves Escape able to stop the first',
   const held = Promise.withResolvers<void>();
   h.state.hold = held.promise;
   const reviewing = h.coordinator.review('plan.md');
-  await until('the reviewers', () => h.rounds.length === 1, 500);
+  await until('the reviewers', () => h.rounds.length === 1);
   await assert.rejects(h.coordinator.review('plan.md'), /Stop the current/);
   const interrupting = h.coordinator.interrupt();
-  await until('the abort', () => h.rounds[0]!.signal.aborted, 500);
+  await until('the abort', () => h.rounds[0]!.signal.aborted);
   held.resolve();
   await interrupting;
   assert.equal(await reviewing, false);
@@ -900,9 +907,9 @@ test('closing Witch during a review aborts its reviewers', async (t) => {
   const held = Promise.withResolvers<void>();
   h.state.hold = held.promise;
   const reviewing = h.coordinator.review('plan.md');
-  await until('the reviewers', () => h.rounds.length === 1, 500);
+  await until('the reviewers', () => h.rounds.length === 1);
   const closing = h.coordinator.close();
-  await until('the abort', () => h.rounds[0]!.signal.aborted, 500);
+  await until('the abort', () => h.rounds[0]!.signal.aborted);
   assert.ok(h.rounds[0]!.signal.reason instanceof NativeStop);
   held.resolve();
   await closing;
@@ -979,7 +986,7 @@ test('closing Witch as a round starts ends the review cleanly', async (t) => {
   });
 
   const reviewing = h.coordinator.review('plan.md');
-  await until('the close', () => closing !== undefined, 500);
+  await until('the close', () => closing !== undefined);
   stop();
   await closing;
   assert.equal(await reviewing, false);
@@ -1006,7 +1013,7 @@ test('closing Witch fails when a reviewer outlives the stop deadline', async (t)
     (error: unknown) => error,
   );
 
-  await until('the reviewers', () => started, 500);
+  await until('the reviewers', () => started);
   await assert.rejects(h.coordinator.close(), NativeStopTimeout);
   assert.ok((await reviewing) instanceof NativeStopTimeout);
 });
@@ -1083,7 +1090,7 @@ for (const [stall, step, plan, blocks] of [
 
     try {
       const reviewing = h.coordinator.review('plan.md');
-      await until(`the stalled ${stall}`, () => waiting, 500);
+      await until(`the stalled ${stall}`, () => waiting);
       await h.coordinator.interrupt();
       assert.equal(await within(reviewing, 3000, 'the review'), false);
       assert.equal(h.rounds.length, 0);
@@ -1144,7 +1151,7 @@ test('Escape keeps a checkout lookup whose Git process fails to stop', async (t)
       .review('plan.md')
       .catch((error: unknown) => error);
 
-    await until('the checkout lookup', () => waiting, 500);
+    await until('the checkout lookup', () => waiting);
     await assert.rejects(h.coordinator.interrupt(), failure);
     assert.equal(await within(reviewing, 3000, 'the review'), failure);
   } finally {
@@ -1164,7 +1171,7 @@ test('Escape during routing launches no reviewer', async (t) => {
     })));
 
   const reviewing = h.coordinator.review('plan.md');
-  await until('the route request', () => routing !== undefined, 500);
+  await until('the route request', () => routing !== undefined);
   await h.coordinator.interrupt();
   assert.equal(await within(reviewing, 3000, 'the review'), false);
   held.resolve();
@@ -1193,7 +1200,7 @@ async function cancelHeldRoute(
   let routed: ReturnType<typeof route> | undefined;
   h.coordination.router = (action, signal) => (routed = route(action, signal));
   const reviewing = h.coordinator.review('plan.md');
-  await until('the held route', held.waiting, 500);
+  await until('the held route', held.waiting);
   await h.coordinator.interrupt();
   assert.equal(await within(reviewing, 3000, 'the review'), false);
   await h.coordinator.newConversation();
@@ -1275,7 +1282,7 @@ test('a route cancelled during its usage refresh posts nothing later', async (t)
   });
 });
 
-test('an interrupted correction turn ends the review and keeps its memory pending', async (t) => {
+test('an interrupted correction turn ends the review and archives its notes', async (t) => {
   const h = await harness(t, undefined, coordinationFixture);
 
   h.state.outcome = (_round, { runtime }) =>
@@ -1291,7 +1298,12 @@ test('an interrupted correction turn ends the review and keeps its memory pendin
 
   assert.equal(await h.coordinator.review('plan.md'), false);
   assert.equal(h.rounds.length, 1);
-  assert.equal(h.coordinator.snapshot.recovery?.kind, 'pending');
+
+  assert.ok(
+    h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
 });
 
 test('prompts typed during a review wait for it', async (t) => {

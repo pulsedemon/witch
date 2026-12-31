@@ -210,6 +210,7 @@ test('interruption and confirmed compaction retain events for the next native tu
   a.a.interruptNext = true;
   await a.coordinator.send('interrupted delivery');
   const delivered = events(a.a.inputs.at(-1)!.context!);
+  assert.equal(delivered.length, 1);
   await a.coordinator.send('retry');
   assert.deepEqual(events(a.a.inputs.at(-1)!.context!), delivered);
   await a.coordinator.send('completed delivery');
@@ -355,19 +356,16 @@ test('idle origin changes use the current project for recipients and notices', a
   );
 });
 
-test('merge notices leave memory recovery and queued user input intact', async (t) => {
+test('merge notices reach the next submission after an interrupted memory write', async (t) => {
   const f = await coordinationFixture(t.onTestFinished);
   const a = await f.start('A');
   a.a.interruptNext = true;
   await a.coordinator.send('remember-port');
-  assert.equal(a.coordinator.snapshot.phase, 'recovery');
-  await a.coordinator.send('queued user request');
   await observe(a);
   await when(a.coordinator, () => notices(a.coordinator).length === 1);
-  assert.equal(a.coordinator.snapshot.phase, 'recovery');
-  assert.deepEqual(a.coordinator.snapshot.queue, ['queued user request']);
+  assert.equal(a.coordinator.snapshot.phase, 'idle');
   assert.equal(a.a.inputs.length, 1);
-  await a.coordinator.recoverMemory('discard');
+  await a.coordinator.send('queued user request');
 
   await when(
     a.coordinator,

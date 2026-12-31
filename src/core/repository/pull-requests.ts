@@ -38,6 +38,10 @@ export const pullRequestSchema = z.object({
 });
 
 export type PullRequest = z.infer<typeof pullRequestSchema> & {
+  /** GitHub's identity from the same read as the head. */
+  nodeId?: string;
+  /** GitHub's creation second and repository for a merged, same-repository pr. */
+  creation?: { repositoryId: string; second: number };
   staleChecks?: string[];
   /** its branch is in another repository. */
   fork?: true;
@@ -84,7 +88,24 @@ export function gitHubRepository(
   return host && repository ? { host, repository } : undefined;
 }
 
+export function pullRequestIdentity({
+  url,
+  nodeId,
+}: PullRequest): string | undefined {
+  const host = gitHubRepository(url)?.host.toLowerCase();
+
+  if (host && nodeId) return JSON.stringify([host, nodeId]);
+}
+
+const creationSecond = z.iso
+  .datetime()
+  .transform((time) => Math.floor(Date.parse(time) / 1000))
+  .pipe(z.int().positive());
+
 const pullRequestView = gitHubPullRequestFields.extend({
+  createdAt: creationSecond.optional().catch(undefined),
+  headRepository: z.object({ id: z.string() }).optional().catch(undefined),
+  id: z.string().optional(),
   mergeable: pullRequestSchema.shape.mergeable.unwrap(),
   mergeStateStatus: z.string().nullish(),
   reviewDecision: z.string().nullish(),
@@ -115,8 +136,8 @@ const pullRequestView = gitHubPullRequestFields.extend({
 });
 
 /**
- * reads the `gh pr view` fields number, state, statusCheckRollup, url, isCrossRepository, headRefName, headRefOid,
- * baseRefName, mergeable, mergeStateStatus, reviewDecision, isDraft and mergedAt.
+ * reads the `gh pr view` fields id, createdAt, headRepository, number, state, statusCheckRollup, url,
+ * isCrossRepository, headRefName, headRefOid, baseRefName, mergeable, mergeStateStatus, reviewDecision, isDraft and mergedAt.
  */
 export function parsePullRequest(json: string): PullRequest {
   const view = pullRequestView.parse(JSON.parse(json));
@@ -124,8 +145,21 @@ export function parsePullRequest(json: string): PullRequest {
 
   const pullRequest: PullRequest = {
     ...fromGitHub(view),
+    ...(view.id ? { nodeId: view.id } : {}),
     ...(view.isCrossRepository ? { fork: true } : {}),
   };
+
+  if (
+    state === 'MERGED' &&
+    pullRequest.nodeId &&
+    view.isCrossRepository === false &&
+    view.headRepository?.id &&
+    view.createdAt
+  )
+    pullRequest.creation = {
+      repositoryId: view.headRepository.id,
+      second: view.createdAt,
+    };
 
   if (state !== 'OPEN')
     return mergedAt ? { ...pullRequest, mergedAt } : pullRequest;
@@ -369,6 +403,74 @@ export async function checksExpected(
     report(error);
 
     return true;
+  }
+}
+
+/**
+ * a pr opened before a local branch was recreated can still be registered or merged afterward.
+ * sample all bases and states so that pr cannot count as newer than the replacement.
+ */
+export async function newestPullRequestSecond(
+  run: Run,
+  cwd: string,
+  { url, nodeId, creation }: PullRequest,
+  signal: AbortSignal,
+) {
+  const github = gitHubRepository(url);
+
+  if (!github || !nodeId || !creation) return;
+
+  try {
+    const { stdout } = await run(
+      'gh',
+      [
+        'api',
+        'graphql',
+        '--hostname',
+        github.host,
+        '-f',
+        `query=query($id:ID!) {
+          node(id:$id) {
+            ... on PullRequest {
+              id
+              repository {
+                id
+                pullRequests(first:1,states:[OPEN,CLOSED,MERGED],orderBy:{field:CREATED_AT,direction:DESC}) {
+                  nodes { createdAt }
+                }
+              }
+            }
+          }
+        }`,
+        '-f',
+        `id=${nodeId}`,
+      ],
+      { cwd, signal, timeout: 30_000 },
+    );
+
+    const { data } = z
+      .object({
+        errors: z.array(z.unknown()).max(0).optional(),
+        data: z.object({
+          node: z.object({
+            id: z.literal(nodeId),
+            repository: z.object({
+              id: z.literal(creation.repositoryId),
+              pullRequests: z.object({
+                nodes: z.tuple([z.object({ createdAt: creationSecond })]),
+              }),
+            }),
+          }),
+        }),
+      })
+      .parse(JSON.parse(stdout));
+
+    const newest = data.node.repository.pullRequests.nodes[0].createdAt;
+
+    if (newest >= creation.second) return newest;
+  } catch {
+    // without an upper bound on earlier prs, every historical proof still has to match.
+    signal.throwIfAborted();
   }
 }
 

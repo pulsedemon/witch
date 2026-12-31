@@ -1,14 +1,19 @@
 import { isUtf8 } from 'node:buffer';
 import { constants, type BigIntStats } from 'node:fs';
 import { lstat, readdir, realpath } from 'node:fs/promises';
-import { dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { errorMessage } from '../../errors.js';
 import { gone, unlessGone } from '../../persistence/json.js';
 import { openWithoutSymlinks } from '../../persistence/open-file.js';
 import { gitIn, outsideRepository } from '../repository/checkout-git.js';
 import type { RetainedReview } from './retained-review.js';
-import { stageCommit, gitRecords, reviewTip } from './expanded-review.js';
+import {
+  stageCommit,
+  gitRecords,
+  reviewTip,
+  type RepairHistory,
+} from './expanded-review.js';
 import {
   contextBudget,
   contextWriter,
@@ -134,13 +139,27 @@ async function* checkoutEntries(
   { root, git, control }: ReviewSource,
   signal: AbortSignal,
   track?: (finished: Promise<void>) => void,
+  ignoredUnder?: string[],
 ) {
   if (!git.length) return yield* directoryEntries(root, control, signal);
 
   const excluded = [...git, control];
   const seen = new Set<string>();
-  const parents = new Map<string, boolean>();
-  const args = ['ls-files', '-z', '--cached', '--others', '--exclude-standard'];
+  const parents = ignoredUnder ? undefined : new Map<string, boolean>();
+
+  const args = ignoredUnder
+    ? [
+        '--literal-pathspecs',
+        'ls-files',
+        '-z',
+        '--others',
+        '--ignored',
+        '--exclude-standard',
+        '--',
+        ...ignoredUnder,
+      ]
+    : ['ls-files', '-z', '--cached', '--others', '--exclude-standard'];
+
   let finished: Promise<void> | undefined;
 
   const paths = gitRecords(root, args, signal, (done) => {
@@ -489,22 +508,78 @@ async function checkCheckout(
 export const checkoutListing = (source: ReviewSource, signal: AbortSignal) =>
   checkCheckout(source, signal, new Map(), undefined);
 
-/** the checkout paths outside `targets` that a turn since `listing`, a `checkoutListing` taken before it, added, removed or rewrote. */
+/** a rule change can hide or expose a file without changing its identity. */
+async function correctionListing(
+  source: ReviewSource,
+  signal: AbortSignal,
+  dirs: string[],
+) {
+  const listing = await checkoutListing(source, signal);
+
+  if (dirs.length) {
+    for await (const { path, stat } of checkoutEntries(
+      source,
+      signal,
+      undefined,
+      dirs,
+    ))
+      if (stat) listing.set(path, identity(stat));
+  }
+
+  return listing;
+}
+
+export async function watchCorrection(
+  source: ReviewSource,
+  signal: AbortSignal,
+  targets: Snapshot['metadata'],
+) {
+  const dirs: string[] = [];
+
+  if (source.git.length) {
+    for (const [file, target] of targets) {
+      const name = basename(file);
+
+      if (name.toLowerCase() !== '.gitignore') continue;
+
+      if (name !== '.gitignore') {
+        const rules = await interruptibleRead(
+          () =>
+            unlessGone(
+              lstat(join(dirname(file), '.gitignore'), { bigint: true }),
+            ),
+          signal,
+        );
+
+        if (rules?.dev !== target.dev || rules.ino !== target.ino) continue;
+      }
+
+      dirs.push(relative(source.root, dirname(file)) || '.');
+    }
+  }
+
+  const before = await correctionListing(source, signal, dirs);
+
+  return () => checkoutChanges(source, signal, before, targets, dirs);
+}
+
 export async function checkoutChanges(
   source: ReviewSource,
   signal: AbortSignal,
   listing: Listing,
   targets: Snapshot['metadata'],
+  dirs: string[] = [],
 ) {
-  const current = await checkoutListing(source, signal);
+  const current = await correctionListing(source, signal, dirs);
+  const changes: string[] = [];
 
-  return [...new Set([...listing.keys(), ...current.keys()])]
-    .filter(
-      (path) =>
-        listing.get(path) !== current.get(path) &&
-        !targets.has(resolve(source.root, path)),
-    )
-    .sort();
+  for (const path of new Set([...listing.keys(), ...current.keys()])) {
+    if (targets.has(resolve(source.root, path))) continue;
+
+    if (listing.get(path) !== current.get(path)) changes.push(path);
+  }
+
+  return changes.sort();
 }
 
 export function reviewContext({
@@ -660,7 +735,11 @@ export function reviewContext({
 
       return [...uncopied];
     },
-    async stage(snapshot: Snapshot, track: (finished: Promise<void>) => void) {
+    async stage(
+      snapshot: Snapshot,
+      track: (finished: Promise<void>) => void,
+      history?: RepairHistory,
+    ) {
       if (tip)
         return stageCommit(
           root,
@@ -669,6 +748,7 @@ export function reviewContext({
           signal,
           { kind: 'committed review context' },
           track,
+          history,
         ).catch(failed);
 
       listing = await checkCheckout(

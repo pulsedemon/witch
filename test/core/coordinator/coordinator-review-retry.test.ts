@@ -15,6 +15,7 @@ import { turnFrame } from '../../fixtures/codex-adapter.js';
 import { growth } from '../../fixtures/codex-compaction.js';
 import { writeMarker } from '../../fixtures/codex-markers.js';
 import type { SendOptions, TurnResult } from '../../../src/agents/types.js';
+import { Workspace } from '../../../src/memory/workspace.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { holdConnect } from '../../fixtures/agent.js';
 import { holdSettlement, when } from '../../fixtures/coordinator.js';
@@ -527,6 +528,36 @@ test.for([
 
         await disconnect(stop);
       });
+
+      if (stage === 'memory recovery') {
+        const status = Workspace.prototype.status;
+
+        vi.spyOn(Workspace.prototype, 'status').mockImplementation(
+          async function (this: Workspace) {
+            const result = await status.call(this);
+
+            if (result.dirty && !closed) await close();
+
+            return result;
+          },
+        );
+      } else {
+        const prepare = Workspace.prototype.prepare;
+
+        vi.spyOn(Workspace.prototype, 'prepare').mockImplementation(
+          async function (this: Workspace, scope) {
+            await prepare.call(this, scope);
+
+            if (
+              !closed &&
+              coordinator.snapshot.items.some(({ text }) =>
+                text.includes('Using accepted memory.'),
+              )
+            )
+              await close();
+          },
+        );
+      }
     } else if (stage.endsWith('activation save')) {
       const save = ConversationStore.prototype.save;
 
@@ -549,29 +580,11 @@ test.for([
     else codex.beforeCheck = close;
 
     assert.equal(await coordinator.feedback.observe(source), true);
-
-    if (recovery) {
-      await when(
-        coordinator,
-        () =>
-          coordinator.snapshot.phase === 'recovery' &&
-          !coordinator.snapshot.automatic,
-      );
-
-      assert.equal(coordinator.switchAwaitingRecovery, true);
-
-      if (stage === 'memory recovery') await close();
-      else codex.beforeCheck = close;
-
-      await coordinator.recoverMemory('accept');
-    }
-
     await settled(h);
     assert.equal(await closed, false);
     assert.equal((await h.f.store.records()).records[0]!.agent, 'claude');
     assert.equal(h.reviews.mock.calls.length, 1);
     assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
-    assert.equal(coordinator.switchAwaitingRecovery, false);
     assert.equal(codex.inputs.length, 0);
     assert.equal(coordinator.reviewFollowUpActive, false);
     await coordinator.send('Next');

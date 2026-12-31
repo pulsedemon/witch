@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { cleanUpMerge } from '../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../src/core/repository/merged.js';
@@ -8,7 +8,7 @@ import { quote } from '../../src/shell.js';
 import { git, identity } from './git.js';
 import { execute } from './merged-environment.js';
 import { scratch } from './scratch.js';
-import { eventually, exists } from './within.js';
+import { written } from './within.js';
 
 export function refreshStep(args: string[]) {
   if (args[0] === 'install') {
@@ -212,7 +212,7 @@ export async function duringFetch(
     pack,
     `#!${process.execPath}
 const { spawnSync } = require('node:child_process');
-const { existsSync, writeFileSync } = require('node:fs');
+const { statSync, writeFileSync } = require('node:fs');
 const git = ${JSON.stringify(realGit)};
 const run = (...args) => {
   const result = spawnSync(git, [...${JSON.stringify(identity)}, ...args], { stdio: 'ignore' });
@@ -225,7 +225,7 @@ const ready = ${
           ? `spawnSync(git, ['-C', ${JSON.stringify(checkout)}, 'branch', '--show-current'], { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }).stdout.trim() === 'main'`
           : 'true'
     };
-if (!existsSync(${JSON.stringify(marker)}) && ready) {
+if (ready && !statSync(${JSON.stringify(marker)}, { throwIfNoEntry: false })?.mtimeMs) {
   writeFileSync(${JSON.stringify(marker)}, '');
   ${script}
 }
@@ -301,7 +301,11 @@ export async function switched() {
   return state;
 }
 
-/** runs a cleanup attempt with `progress`, aborts it once `marker` exists, and checks that the abort stopped it. */
+/**
+ * runs a cleanup attempt with `progress`, aborts it once a hook writes or touches `marker`, and checks that the abort
+ * stopped it. `marker` exists beforehand with mtime 0, so hooks check its mtime, not its existence. watching a regular
+ * file avoids delayed directory events on macOS.
+ */
 export async function interrupt(
   signal: AbortSignal,
   checkout: string,
@@ -309,34 +313,36 @@ export async function interrupt(
   marker: string,
   progress: MergeCleanup,
 ) {
+  await writeFile(marker, 'waiting', { flag: 'wx' });
+  await utimes(marker, 0, 0);
   const controller = new AbortController();
-  let settled = false;
 
-  // observed from the start, so a cleanup that settles before the held command ends the wait
+  const entered = written(
+    marker,
+    async () => (await stat(marker)).mtimeMs !== 0,
+    AbortSignal.any([signal, controller.signal]),
+  );
+
   const outcome = cleanUpMerge(checkout, pullRequest(tip), idle, {
     signal: controller.signal,
     progress,
-  })
-    .then(
-      (result) => ({ result }),
-      (error: unknown) => ({ error }),
-    )
-    .finally(() => void (settled = true));
+  }).then(
+    (result) => ({ result }),
+    (error: unknown) => ({ error }),
+  );
+
+  let stopped;
 
   try {
-    await eventually(
-      signal,
-      'the held command',
-      () => settled || exists(marker),
-    );
+    await Promise.race([outcome, entered]);
   } finally {
     controller.abort();
+    stopped = await outcome;
   }
 
-  const stopped = await outcome;
   assert.ok('error' in stopped, 'the cleanup finished instead of stopping');
-  // cleanup tells its own cancellation from a failure by identity, so an equal error would not do
-  assert.equal(stopped.error, controller.signal.reason);
+
+  if (stopped.error !== controller.signal.reason) throw stopped.error;
 }
 
 export async function mergedOrigin(
@@ -375,7 +381,7 @@ export const branches = async (checkout: string) =>
     )
   ).split('\n');
 
-/** a pull request url `headRetention` reads as GitHub's, which `pullRequest`'s url isn't. */
+/** a GitHub URL for tests that run the retention policy lookup. */
 export const url = 'https://github.test/o/r/pull/7';
 
 const lookup = [

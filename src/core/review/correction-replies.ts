@@ -13,6 +13,7 @@ const declinesSchema = z.object({
 });
 
 const repairCorrectionSchema = declinesSchema.extend({
+  fixed: z.array(z.number().int().positive()),
   // z.record drops __proto__, which can be a literal target path.
   screened: z.custom<Record<string, unknown>>(
     (value) =>
@@ -20,7 +21,7 @@ const repairCorrectionSchema = declinesSchema.extend({
   ),
 });
 
-/** even a correction without edits can send a decline reason to the next reviewer. */
+/** without a verification round every discovery blocker needs an explicit disposition. */
 export function parseRepairCorrection(
   reply: string,
   blockers: readonly Finding[],
@@ -37,12 +38,18 @@ export function parseRepairCorrection(
   if (!correction)
     return { invalid: 'the repair correction lacks a valid screening reply' };
 
-  const { screened, declined } = correction;
+  const { screened, fixed, declined } = correction;
 
   if (!matchesScreened(screened, before, after))
     return { invalid: 'the repair edits do not match a screened correction' };
 
-  return checkedReasons(blockers, declined);
+  if (fixed.length && !Object.keys(screened).length)
+    return { invalid: 'the repair reported a fix without editing a target' };
+
+  if (fixed.length + declined.length !== blockers.length)
+    return { invalid: 'the repair left a blocker unresolved' };
+
+  return checkedReasons(blockers, declined, fixed);
 }
 
 /** every changed target has the digest of its current bytes, and nothing else has one. */
@@ -109,7 +116,11 @@ export function parseExpansion(
 
   const { expand, declined } = parsed.data;
 
-  return checkedReasons(blockers, expand, declined);
+  return checkedReasons(
+    blockers,
+    expand,
+    declined.map(({ blocker }) => blocker),
+  );
 }
 
 type Reasons = z.infer<typeof declinesSchema>['declined'];
@@ -117,9 +128,9 @@ type Reasons = z.infer<typeof declinesSchema>['declined'];
 function checkedReasons(
   blockers: readonly Finding[],
   reasons: Reasons,
-  other: Reasons = [],
+  other: number[] = [],
 ): Declined[] | { invalid: string } {
-  const ids = [...reasons, ...other].map(({ blocker }) => blocker);
+  const ids = [...reasons.map(({ blocker }) => blocker), ...other];
 
   if (
     new Set(ids).size !== ids.length ||

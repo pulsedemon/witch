@@ -55,7 +55,19 @@ test('completion identifies the successful activity only after its final save', 
     assert.equal(coordinator.snapshot.completedTurn, activity.id);
     const stored = await readRecord(root, id);
     assert.equal(stored.activity, undefined);
-    assert.deepEqual(stored.lastTurn, { id: activity.id, status: 'completed' });
+
+    const row = coordinator.snapshot.items.find(
+      ({ kind, text }) => kind === 'user' && text === 'remember-port',
+    );
+
+    assert.ok(row);
+
+    assert.deepEqual(stored.lastTurn, {
+      id: activity.id,
+      row: row.id,
+      status: 'completed',
+    });
+
     assert.equal(coordinator.snapshot.completedTurn, stored.lastTurn.id);
   } finally {
     saving?.mockRestore();
@@ -141,7 +153,19 @@ for (const outcome of ['failed', 'interrupted', 'preparation'] as const)
 
         await sending;
         const stored = await readRecord(root, id);
-        assert.deepEqual(stored.lastTurn, { id: activity.id, status: outcome });
+
+        const row = coordinator.snapshot.items.find(
+          ({ kind, text }) => kind === 'user' && text === 'next turn',
+        );
+
+        assert.ok(row);
+
+        assert.deepEqual(stored.lastTurn, {
+          id: activity.id,
+          row: row.id,
+          status: outcome,
+        });
+
         assert.notEqual(stored.lastTurn.id, previous!.id);
       } else await sending;
 
@@ -366,8 +390,15 @@ test('clearing a publication report without another turn does not replay complet
   );
 
   try {
-    hook.current = async (command, run) => {
-      if (command[0] !== 'update-ref') return run();
+    hook.current = async (command, run, { input }) => {
+      if (
+        command[0] !== 'update-ref' ||
+        !(
+          command[1] === 'refs/heads/main' ||
+          input?.toString().includes('update refs/heads/main ')
+        )
+      )
+        return run();
 
       hook.current = passThrough;
 

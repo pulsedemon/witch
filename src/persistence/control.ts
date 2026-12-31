@@ -199,6 +199,16 @@ export type ControlRequest = z.infer<typeof controlRequestSchema>;
 
 export type ControlOutcome = z.infer<typeof controlOutcomeSchema>;
 
+type Published = (outcome: ControlOutcome | undefined) => void;
+
+/** owned registrations settle on client acknowledgement. other replies settle on write. failure returns undefined. */
+export type OnReply = (callback: Published) => void;
+
+type ControlHandler = (
+  request: ControlRequest,
+  onReply: OnReply,
+) => Promise<ControlOutcome>;
+
 export type ControlResult = z.infer<typeof controlResultSchema>;
 
 function missing(error: unknown): undefined {
@@ -812,6 +822,7 @@ export class ControlHost {
   private readonly handling = new Map<string, Promise<void>>();
   /** answered requests whose files are being removed, by id. */
   private readonly expiring = new Map<string, Promise<void>>();
+  private readonly receipts = new Map<string, () => void>();
   /** each serial group takes one reply descriptor at a time. */
   private readonly busy = new Set<false | string>();
   /** rereading every pending request can stall the queue for seconds. only a rejected entry can be corrected under the same ID. */
@@ -832,9 +843,7 @@ export class ControlHost {
 
   private constructor(
     readonly directory: string,
-    private readonly handle: (
-      request: ControlRequest,
-    ) => Promise<ControlOutcome>,
+    private readonly handle: ControlHandler,
     private readonly failed: (error: unknown) => void,
     private readonly recovered?: () => void,
     private readonly arbitrated = false,
@@ -863,7 +872,7 @@ export class ControlHost {
 
   static async open(
     directory: string,
-    handle: (request: ControlRequest) => Promise<ControlOutcome>,
+    handle: ControlHandler,
     failed: (error: unknown) => void,
     recovered?: () => void,
     {
@@ -916,6 +925,9 @@ export class ControlHost {
   async close(): Promise<void> {
     this.closed = true;
     this.watcher?.close();
+
+    for (const cancel of this.receipts.values()) cancel();
+
     clearTimeout(this.timer);
     await Promise.all([this.bell?.close().catch(() => {}), this.drain()]);
   }
@@ -1156,8 +1168,11 @@ export class ControlHost {
       return;
     }
 
-    if (Date.now() < expiry(request)) return expiry(request);
+    const until = expiry(request) + (this.receipts.has(id) ? removalWindow : 0);
 
+    if (Date.now() < until) return until;
+
+    this.receipts.get(id)?.();
     this.expireAnswered(request);
   }
 
@@ -1245,6 +1260,7 @@ export class ControlHost {
   ): Promise<void> {
     let outcome: ControlOutcome | typeof notHandled;
     let taken: FileHandle | undefined;
+    let published: Published | undefined;
     exchange.handled = Date.now();
 
     if (request.version === 2) {
@@ -1259,7 +1275,9 @@ export class ControlHost {
       else {
         if (!taken) checkDeadline(request.deadline);
 
-        outcome = await this.handle(request);
+        outcome = await this.handle(request, (callback) => {
+          published = callback;
+        });
       }
     } catch (error) {
       outcome =
@@ -1271,6 +1289,7 @@ export class ControlHost {
     exchange.settled = Date.now();
 
     if (Date.now() >= expiry(request)) {
+      published?.(undefined);
       this.slow?.(controlTiming(exchange, request, 'expired'));
       await taken?.close();
       await this.expire(request);
@@ -1278,10 +1297,68 @@ export class ControlHost {
       return;
     }
 
-    await this.reply(id, outcome, taken, exchange);
+    try {
+      await this.reply(id, outcome, taken, exchange, (written) => {
+        if (!published) return;
+
+        if (outcome.kind === 'not-handled') published(undefined);
+        // a late callback can follow a client read that validated and unlinked before the deadline
+        else if (
+          request.version === 1 &&
+          outcome.kind === 'familiar-registered' &&
+          outcome.owned
+        )
+          this.awaitReceipt(request, outcome, published);
+        else if (written >= expiry(request)) published(undefined);
+        else published(outcome);
+      });
+    } finally {
+      if (exchange.written === undefined) published?.(undefined);
+    }
 
     if (exchange.synced! - exchange.created >= slowExchange)
       this.slow?.(controlTiming(exchange, request, 'replied'));
+  }
+
+  /** before host cleanup, a v1 client removes its inbox entry only after validating the reply. */
+  private awaitReceipt(
+    request: ControlRequest,
+    outcome: ControlOutcome,
+    publish: Published,
+  ) {
+    if (this.closed) return publish(undefined);
+
+    const { id, deadline } = request;
+    const cutoff = deadline + removalWindow;
+    const inbox = join(this.directory, 'inbox', `${id}.json`);
+    let retry: NodeJS.Timeout | undefined;
+    const cancel = () => finish(false);
+    const timer = setTimeout(cancel, Math.max(0, cutoff - Date.now())).unref();
+
+    const finish = (accepted: boolean) => {
+      if (this.receipts.get(id) !== cancel) return;
+
+      this.receipts.delete(id);
+      clearTimeout(timer);
+      clearTimeout(retry);
+      publish(accepted && Date.now() < cutoff ? outcome : undefined);
+    };
+
+    const check = async () => {
+      try {
+        await files.lstat(inbox);
+      } catch (error) {
+        finish((error as NodeJS.ErrnoException).code === 'ENOENT');
+
+        return;
+      }
+
+      if (this.receipts.get(id) === cancel)
+        retry = setTimeout(() => void check(), 25).unref();
+    };
+
+    this.receipts.set(id, cancel);
+    void check();
   }
 
   private async reply(
@@ -1289,6 +1366,7 @@ export class ControlHost {
     outcome: ControlOutcome | typeof notHandled,
     taken?: FileHandle,
     exchange?: Exchange,
+    written?: (time: number) => void,
   ): Promise<void> {
     const file =
       taken ??
@@ -1298,7 +1376,10 @@ export class ControlHost {
       // the final newline marks a complete reply while clients can observe a partial write.
       await file.writeFile(`${JSON.stringify({ ...outcome, id })}\n`);
 
-      if (exchange) exchange.written = Date.now();
+      if (exchange) {
+        exchange.written = Date.now();
+        written?.(exchange.written);
+      }
 
       await file.sync();
 

@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import { EarlierRequests } from '../../../src/core/review/earlier-requests.js';
-import type { Finding } from '../../../src/core/review/review.js';
+import {
+  correctionPrompt,
+  type Finding,
+} from '../../../src/core/review/review.js';
 
 const finding = (summary: string, line = 1): Finding => ({
   file: 'plan.md',
@@ -18,6 +21,11 @@ test('a request sees earlier requests and their rounds in order, and not its own
   first.blocked(1, [finding('first one'), finding('first two', 2)], []);
   first.blocked(2, [finding('first verified', 3)], []);
   const second = history.begin('a');
+  assert.equal(second.stalledDiscovery(1), undefined);
+  const rising = second.stalledDiscovery(3)!;
+  assert.equal(rising.previous, 2);
+  assert.match(rising.report, /2\. plan.md:2: first two/);
+  assert.ok(!rising.report.includes('first verified'));
   const section = second.section()!;
   second.blocked(1, [finding('second one')], []);
 
@@ -39,6 +47,34 @@ test('a request sees earlier requests and their rounds in order, and not its own
   assert.ok(!section.includes('second one'));
   assert.equal(second.section(), section);
   assert.match(history.begin('a').section()!, /Request 2, round 1 blocking/);
+});
+
+test('partial discovery stays in the brief but the correction compares with the last complete discovery', () => {
+  const history = new EarlierRequests<string>();
+  history.begin('a').blocked(1, [finding('old\ud800'), finding('second')], []);
+  history.begin('a').blocked(1, [finding('partial')], [], true);
+  const next = history.begin('a');
+  assert.match(next.section()!, /partial/);
+  assert.equal(next.stalledDiscovery(1), undefined);
+  const comparison = next.stalledDiscovery(2)!;
+  assert.equal(comparison.previous, 2);
+  assert.match(comparison.report, /old\ufffd/);
+  assert.doesNotMatch(comparison.report, /partial/);
+});
+
+test('a comparison that pushes the report past the inline limit preserves a deliverable current finding', () => {
+  const history = new EarlierRequests<string>();
+  history.begin('a').blocked(1, [finding('x'.repeat(3000))], []);
+
+  const { report } = correctionPrompt({
+    targets: ['plan.md'],
+    findings: [finding('current\ud800')],
+    outgoingPatch: 'x'.repeat(14000),
+    stalled: history.begin('a').stalledDiscovery(1),
+  });
+
+  assert.match(report, /current\ufffd/);
+  assert.ok(report.isWellFormed());
 });
 
 test('a round that only held discovery blockers shows each under its discovery number, and a round with neither is not recorded', () => {

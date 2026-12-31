@@ -46,18 +46,28 @@ export interface ReviewRequest {
 
   finalCorrection(digests: TargetDigests): void;
 
-  /** the review ended unsettled with `blockers` open. a stop after verification counts each new blocker a reviewer reported there, so a defect two reviewers report counts twice, and each numbered discovery blocker left unresolved, once however many verdicts leave it so; the stop before verification for blockers a correction neither applied nor declined counts each one, and a stop for files it edited outside the targets counts none. `reviewed` identifies the targets as that stop's last round read them. */
-  blockerStop?(blockers: number, reviewed: ReviewedTargets): void;
+  /**
+   * records a counted stop and the targets its last round read. with `verified`, count one per new
+   * blocker per reviewer and one per unresolved numbered blocker. otherwise count unapplied,
+   * undeclined blockers. outside edits, missing targets and refused plan reviews record no stop.
+   */
+  blockerStop?(
+    blockers: number,
+    reviewed: ReviewedTargets,
+    verified: boolean,
+  ): void;
 
   /** a review that defers non-blocking fixes to its final correction ended unsettled. */
   deferredStop?(): void;
+
+  planReviewRefused?(): void;
 
   /** a correction turn was refused for usage. supplying it lets the review's continuation move to another runtime. */
   correctionExhausted?(result: TurnResult, correction: Correction): void;
 
   screen?: ScreenedReview;
   stagingFailed?: (kind?: StagingKind) => void;
-  oversizedPushBrief?(): void;
+  oversizedRepairBrief?(): void;
 
   feedback?: {
     batch: ReviewBatch;

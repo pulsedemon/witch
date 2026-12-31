@@ -1,9 +1,10 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { remaining } from '../../persistence/coordination.js';
+import { unlessGone } from '../../persistence/json.js';
 import { reviewGitEnv } from '../review/expanded-review.js';
 import { runCommand, streamCommand } from './command.js';
-import { pendingMerge } from './checkout-git.js';
+import { gitPath, pendingMerge } from './checkout-git.js';
 import type { Repair } from './pr-repair.js';
 import { statusArgs, statusEnv, type Run } from './repository.js';
 
@@ -76,7 +77,12 @@ async function cleanRepairCheckout(
   deadline?: number,
   branch?: string,
 ): Promise<boolean> {
-  if (await pendingMerge(repairGit(run, cwd, signal))) return false;
+  const git = repairGit(run, cwd, signal);
+
+  if (await pendingMerge(git)) return false;
+
+  if (await unlessGone(lstat(await gitPath(git, 'BISECT_START'))))
+    throw new Error(`A Git bisect is active in ${cwd}.`);
 
   const links = await repairGitlinks(cwd, signal, deadline);
 
@@ -138,7 +144,11 @@ async function cleanRepairCheckout(
   );
 }
 
-export async function openingCheckout(cwd: string, signal: AbortSignal) {
+/** the checked-out branch and commit; a checkout with no confirmed branch has none, and a failed read returns nothing. */
+export async function checkoutHead(
+  cwd: string,
+  signal: AbortSignal,
+): Promise<{ branch?: string; commit: string } | undefined> {
   const run: Run = (command, args, options) => {
     signal.throwIfAborted();
 
@@ -152,19 +162,30 @@ export async function openingCheckout(cwd: string, signal: AbortSignal) {
       { cwd, timeout: 1000, env: await statusEnv(run, cwd) },
     );
 
-    const branch = /^# branch\.head (.+)$/m.exec(result.stdout)?.[1];
+    // only LF ends a record; a branch name can hold other line separators
+    const branch = /(?:^|\n)# branch\.head ([^\n]+)/.exec(result.stdout)?.[1];
     const commit = /^# branch\.oid ([a-f0-9]+)$/m.exec(result.stdout)?.[1];
 
-    if (
-      branch &&
-      commit &&
-      (branch !== '(detached)' ||
-        (await repairGit(run, cwd, signal)('symbolic-ref', '-q', 'HEAD')) ===
-          'refs/heads/(detached)')
-    )
-      return { branch, commit };
+    if (!branch || !commit) return;
+
+    if (branch !== '(detached)') return { branch, commit };
+
+    // one read for both, so a branch named (detached) gets its own commit
+    const [oid, head] = (
+      await repairGit(run, cwd, signal)(
+        'rev-parse',
+        'HEAD',
+        '--symbolic-full-name',
+        'HEAD',
+      )
+    ).split('\n');
+
+    // any other answer is a detach or a switch since the status read
+    return head === 'refs/heads/(detached)' && oid
+      ? { branch, commit: oid }
+      : { commit };
   } catch {
-    // a failed opening read leaves recovery ineligible.
+    // a failed read returns no checkout.
   }
 }
 
@@ -195,15 +216,46 @@ export async function preparedBase(
   const cwd = root.stdout.replace(/\n$/, '');
   const git = repairGit(run, cwd, signal);
 
-  const [head, first, second, extra] = (
-    await git('rev-list', '--parents', '-1', 'HEAD', '--')
-  ).split(' ');
+  const commits = (
+    await git(
+      'rev-list',
+      '--first-parent',
+      '--parents',
+      `${commit}..HEAD`,
+      '--',
+    )
+  )
+    .split('\n')
+    .map((row) => row.split(' '));
 
-  if (!head || head !== repair.prepared || first !== commit || !second || extra)
+  const head = commits[0]?.[0];
+  const [base, ...earlier] = commits.flatMap(([, , second]) => second ?? []);
+
+  if (
+    !head ||
+    head !== repair.prepared ||
+    commits.at(-1)![1] !== commit ||
+    commits.some((row) => row.length < 2 || row.length > 3) ||
+    commits.at(-1)!.length !== 3 ||
+    (!repair.left && commits.length > 1)
+  )
     return;
+
+  // GitHub confirms only the last merged commit, so each earlier one must be an older tip of the same branch
+  for (const tip of earlier) {
+    const path = await git(
+      'rev-list',
+      '--first-parent',
+      '--parents',
+      `${tip}..${base}`,
+      '--',
+    );
+
+    if (path.split('\n').at(-1)?.split(' ')[1] !== tip) return;
+  }
 
   if (!(await cleanRepairCheckout(run, cwd, head, signal, deadline, branch)))
     return;
 
-  return second;
+  return base;
 }

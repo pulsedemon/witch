@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import type { TestContext } from 'vitest';
 import type { AgentEvent } from '../../../src/agents/types.js';
+import { Memory } from '../../../src/memory/memory.js';
 import { Workspace } from '../../../src/memory/workspace.js';
 import { Attachments } from '../../../src/core/attachments.js';
 import { refused } from '../../../src/core/runtime/usage.js';
@@ -15,6 +16,7 @@ import {
   pauseDiscovery,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
+import { onlyMemoryArchive } from '../../fixtures/coordinator-memory.js';
 import { passThrough } from '../../fixtures/git.js';
 import { png } from '../../fixtures/png.js';
 import { scratch } from '../../fixtures/scratch.js';
@@ -23,6 +25,7 @@ import {
   notices,
   quiescent,
   settlementWaited,
+  when,
 } from '../../fixtures/coordinator.js';
 import {
   continuation,
@@ -142,6 +145,7 @@ test('a workflow can hold a background switch after native idle', async (t) => {
     emit({ type: 'exhausted' });
     await coordinator.send('Queued during the workflow');
     emit({ type: 'running', running: false });
+    await until('native settlement', () => quiescent(coordinator));
     assert.equal(coordinator.snapshot.phase, 'idle');
     assert.equal(session.closed, false);
     assert.equal(codex.inputs.length, 0);
@@ -167,33 +171,46 @@ test('a workflow can hold a background switch after native idle', async (t) => {
   }
 });
 
-test('a pending compact runs on the destination after background continuation', async () => {
-  const { coordinator, claude, codex, emit } = await completedForBackground();
+test.for(['before', 'during'] as const)(
+  'background exhaustion %s a manual compact sends it only to the destination',
+  async (timing, t) => {
+    const f = await completedForBackground();
+    const { coordinator: c, claude, codex, emit } = f;
 
-  try {
-    emit({ type: 'running', running: true });
-    emit({ type: 'exhausted' });
-    const compacting = coordinator.compact();
-    await coordinator.send('After compact');
-    emit({ type: 'running', running: false });
-    assert.equal(await within(compacting, 5000, 'destination compact'), true);
+    try {
+      emit({ type: 'running', running: true });
 
-    await until(
-      'queued prompt after compact',
-      () => codex.inputs.length === 2 && coordinator.snapshot.phase === 'idle',
-    );
+      if (timing === 'before') emit({ type: 'exhausted' });
 
-    assert.equal(claude.compactions.length, 0);
-    assert.equal(codex.compactions.length, 1);
+      const compacting = c.compact();
 
-    assert.deepEqual(
-      codex.inputs.map(({ prompt }) => prompt),
-      [continuation, 'After compact'],
-    );
-  } finally {
-    await coordinator.close();
-  }
-});
+      if (timing === 'during') {
+        await when(c, () => c.snapshot.phase === 'compacting');
+        emit({ type: 'exhausted' });
+      }
+
+      await c.send('After compact');
+      emit({ type: 'running', running: false });
+      assert.equal(await compacting, true);
+
+      await onChange(
+        c.subscribe,
+        () => codex.inputs.length === 2 && c.snapshot.phase === 'idle',
+        t.signal,
+      );
+
+      assert.equal(claude.compactions.length, 0);
+      assert.equal(codex.compactions.length, 1);
+
+      assert.deepEqual(
+        codex.inputs.map(({ prompt }) => prompt),
+        [continuation, 'After compact'],
+      );
+    } finally {
+      await c.close();
+    }
+  },
+);
 
 test('a queued compact runs on the destination after ordinary continuation', async () => {
   const { coordinator, claude, codex } = await exhaustion();
@@ -262,6 +279,7 @@ test('Escape cancels a pending background switch and late events cannot revive i
     await coordinator.interrupt();
     emit({ type: 'running', running: false });
     emit({ type: 'exhausted' });
+    await until('native settlement', () => quiescent(coordinator));
     assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
     assert.equal(codex.inputs.length, 0);
     await coordinator.send('User resumed');
@@ -581,7 +599,7 @@ test('commands queued during destination refresh stop the switch before disconne
   }
 });
 
-test('background memory waits for recovery, then continues completed work on the destination', async (t) => {
+test('background memory is archived and completed work continues on the destination', async () => {
   const { coordinator, claude, codex, emit, store } =
     await completedForBackground();
 
@@ -594,15 +612,9 @@ test('background memory waits for recovery, then continues completed work on the
     );
 
     emit({ type: 'exhausted' });
-    emit({ type: 'running', running: false });
-
-    await onChange(
-      coordinator.subscribe,
-      () => coordinator.snapshot.phase === 'recovery',
-      t.signal,
-    );
-
+    await coordinator.send('Queued during recovery');
     assert.equal(codex.inputs.length, 0);
+    emit({ type: 'running', running: false });
 
     assert.equal(
       (await store.records()).records.find(
@@ -611,18 +623,15 @@ test('background memory waits for recovery, then continues completed work on the
       'completed',
     );
 
-    await assert.rejects(
-      coordinator.recoverMemory('keep'),
-      /Accept these memory changes/,
-    );
-
-    await coordinator.send('Queued during recovery');
-    await coordinator.recoverMemory('accept');
-
-    await onChange(
-      coordinator.subscribe,
-      () => codex.inputs.length >= 2 && coordinator.snapshot.phase === 'idle',
-      t.signal,
+    await until(
+      'background switch and prompt delivery to settle',
+      () =>
+        coordinator.snapshot.phase === 'idle' &&
+        !coordinator.snapshot.automatic &&
+        !coordinator['runtimes'].backgroundPending &&
+        notices(coordinator).some((text) =>
+          text.includes('Using accepted memory.'),
+        ),
     );
 
     assert.deepEqual(
@@ -630,14 +639,20 @@ test('background memory waits for recovery, then continues completed work on the
       [continuation, 'Queued during recovery'],
     );
 
-    assert.match(codex.inputs[0]!.context!, /Background note/);
+    assert.ok(
+      coordinator.snapshot.items.some(({ text }) =>
+        text.includes('Using accepted memory.'),
+      ),
+    );
+
+    assert.doesNotMatch(codex.inputs[0]!.context!, /Background note/);
     assert.equal(claude.inputs.length, 1);
   } finally {
     await coordinator.close();
   }
 });
 
-test('a blocked recovery retry holds the queue even after the source disconnected', async (t) => {
+test('a blocker after archival holds the queue even after the source disconnected', async (t) => {
   const { coordinator, claude, codex, emit } = await completedForBackground();
   const { session, options } = claude.sessions.at(-1)!;
   const close = session.close.bind(session);
@@ -649,22 +664,13 @@ test('a blocked recovery retry holds the queue even after the source disconnecte
       'Notes written during disconnect.',
     );
 
-    return close(...args);
+    await close(...args);
+    release = coordinator.holdPromptDelivery();
+    await coordinator.send('Keep this queued');
   });
 
   try {
     emit({ type: 'exhausted' });
-
-    await onChange(
-      coordinator.subscribe,
-      () => coordinator.snapshot.phase === 'recovery',
-      t.signal,
-    );
-
-    assert.equal(session.closed, true);
-    release = coordinator.holdPromptDelivery();
-    await coordinator.send('Keep this queued');
-    await coordinator.recoverMemory('discard');
 
     await onChange(
       coordinator.subscribe,
@@ -676,7 +682,15 @@ test('a blocked recovery retry holds the queue even after the source disconnecte
       t.signal,
     );
 
-    release();
+    assert.equal(session.closed, true);
+
+    assert.ok(
+      coordinator.snapshot.items.some(({ text }) =>
+        text.includes('Using accepted memory.'),
+      ),
+    );
+
+    release?.();
 
     await onChange(
       coordinator.subscribe,
@@ -720,7 +734,6 @@ for (const stage of ['add', 'commit-tree'] as const)
 
     try {
       await coordinator.send('remember-port');
-      assert.equal(coordinator.snapshot.phase, 'recovery');
 
       assert.equal(
         (await store.records()).records.find(
@@ -729,23 +742,19 @@ for (const stage of ['add', 'commit-tree'] as const)
         'completed',
       );
 
-      assert.match(coordinator.snapshot.recovery!.diff, /4567/);
-      assert.equal(codex.inputs.length, 0);
-
-      assert.ok(
-        (await store.records()).records.find(
-          ({ id }) => id === coordinator.snapshot.conversation!.id,
-        )!.activity,
-      );
-
-      hook.current = passThrough;
-      await coordinator.recoverMemory('discard');
-
       await until(
-        'continuation after discarding background memory',
+        'continuation after archiving background memory',
         () =>
           codex.inputs.length === 1 && coordinator.snapshot.phase === 'idle',
       );
+
+      assert.match(notices(coordinator).join('\n'), /Using accepted memory\./);
+      const workspace = coordinator['workspace']!;
+      const { cwd } = coordinator.snapshot.conversation!;
+      const { project } = await workspace.memory.scopePaths(cwd);
+      const archive = await onlyMemoryArchive(workspace);
+      const note = join(archive, project, 'MEMORY.md');
+      assert.equal(await readFile(note, 'utf8'), 'Use port 4567.');
 
       assert.deepEqual(
         codex.inputs.map(({ prompt }) => prompt),
@@ -1024,25 +1033,34 @@ for (const blocked of ['capacity', 'command'] as const)
         'Unfinished background note.',
       );
 
-      emit({ type: 'exhausted' });
+      let attempts = 0;
+      const status = Workspace.prototype.status;
+      let queued = false;
 
-      await until(
-        'memory decision',
-        () => coordinator.snapshot.phase === 'recovery',
+      vi.spyOn(Workspace.prototype, 'status').mockImplementation(
+        async function (this: Workspace) {
+          const result = await status.call(this);
+
+          if (result.dirty && !queued) {
+            queued = true;
+
+            codex.accountRead = async () => {
+              attempts++;
+
+              return reading(100)();
+            };
+
+            if (blocked === 'command')
+              release = coordinator.holdPromptDelivery();
+
+            await coordinator.send('Retained input');
+          }
+
+          return result;
+        },
       );
 
-      let attempts = 0;
-
-      codex.accountRead = async () => {
-        attempts++;
-
-        return reading(100)();
-      };
-
-      if (blocked === 'command') release = coordinator.holdPromptDelivery();
-
-      await coordinator.send('Retained input');
-      await coordinator.recoverMemory('accept');
+      emit({ type: 'exhausted' });
 
       await until(
         'single blocker',
@@ -1064,6 +1082,12 @@ for (const blocked of ['capacity', 'command'] as const)
             : 'commands are pending',
         ),
       ).length;
+
+      assert.ok(
+        coordinator.snapshot.items.some(({ text }) =>
+          text.includes('Using accepted memory.'),
+        ),
+      );
 
       assert.equal(count, 1);
       assert.equal(attempts, blocked === 'capacity' ? 1 : 0);
@@ -1240,7 +1264,7 @@ for (const stage of ['scope', 'activity', 'compaction'] as const)
   });
 
 test.for([false, true])(
-  'background rejection during transcript flush keeps dirty memory for recovery (reported error: %s)',
+  'background rejection during transcript flush archives unfinished notes (reported error: %s)',
   async (reportError, t) => {
     const { coordinator, claude, codex, emit, store } =
       await completedForBackground();
@@ -1285,24 +1309,22 @@ test.for([false, true])(
 
       release.resolve();
       await sending;
-      assert.equal(coordinator.snapshot.phase, 'recovery');
-      assert.match(coordinator.snapshot.recovery!.diff, /4567/);
+
+      assert.ok(
+        coordinator.snapshot.items.some(({ text }) =>
+          text.includes('Using accepted memory.'),
+        ),
+      );
 
       assert.equal(
         (await store.records()).records[0]!.lastTurn!.status,
         'completed',
       );
 
-      assert.equal(codex.inputs.length, 0);
-
-      if (!reportError) {
-        await assert.rejects(
-          coordinator.recoverMemory('keep'),
-          /Accept these memory changes/,
-        );
-
-        await coordinator.recoverMemory('accept');
-
+      if (reportError) {
+        assert.equal(codex.inputs.length, 0);
+        assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
+      } else {
         await onChange(
           coordinator.subscribe,
           () =>
@@ -1376,11 +1398,15 @@ for (const stage of [
     };
 
     const save = ConversationStore.prototype.save;
-    const scope = Workspace.prototype.scope;
+    const scope = Memory.prototype.scopePaths;
 
     if (stage === 'settlement')
       hook.current = async (command, run) => {
-        if (command[0] === 'status') restart();
+        if (
+          coordinator.snapshot.phase === 'switching' &&
+          command[0] === 'status'
+        )
+          restart();
 
         return run();
       };
@@ -1403,28 +1429,29 @@ for (const stage of [
       );
 
     if (stage === 'connection')
-      vi.spyOn(Workspace.prototype, 'scope').mockImplementation(async function (
-        this: Workspace,
-        cwd,
-      ) {
-        const result = await scope.call(this, cwd);
+      vi.spyOn(Memory.prototype, 'scopePaths').mockImplementation(
+        async function (this: Memory, cwd) {
+          const result = await scope.call(this, cwd);
 
-        if (coordinator.snapshot.conversation?.handoff?.to === 'codex')
-          restart();
+          if (coordinator.snapshot.conversation?.handoff?.to === 'codex')
+            restart();
 
-        return result;
-      });
+          return result;
+        },
+      );
 
     const waited = settlementWaited(coordinator);
 
     try {
       emit({ type: 'running', running: true });
-
-      if (stage === 'task') restart();
-
       emit({ type: 'exhausted' });
       await coordinator.send('Queued after report');
       emit({ type: 'running', running: false });
+
+      if (stage === 'task') {
+        assert.equal(coordinator.snapshot.nativeRunning, false);
+        restart();
+      }
 
       // a run that restarts before the operation's settlement holds it open until the run ends
       await until(
@@ -1434,6 +1461,7 @@ for (const stage of [
 
       assert.equal(coordinator.snapshot.conversation!.agent, 'claude');
       assert.equal(claude.sessions.at(-1)!.session.closed, false);
+      assert.equal(coordinator.snapshot.nativeRunning, true);
       assert.equal(codex.inputs.length, 0);
       emit({ type: 'running', running: false });
       assert.equal(codex.inputs.length, 0);

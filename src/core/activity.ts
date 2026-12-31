@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { errorMessage } from '../errors.js';
+import { errorMessage, failureOf } from '../errors.js';
 import { projectKey } from '../memory/memory.js';
 import type { Memory, MemoryScope } from '../memory/memory.js';
 import { within } from '../paths.js';
@@ -65,6 +65,7 @@ export async function startActivity(
   kind: Activity['kind'],
   root: string,
   scope?: MemoryScope,
+  settle?: () => Promise<void>,
 ): Promise<{ activity: Activity; scope: MemoryScope; notice?: string }> {
   scope ??= await workspace.memory.scopePaths(conversation.cwd);
   await workspace.ensureWorktree();
@@ -75,7 +76,13 @@ export async function startActivity(
     root,
   );
 
-  const begun = await workspace.begin(scope, ledger, former);
+  const begun = await workspace.begin(
+    scope,
+    ledger,
+    former,
+    kind === 'memory-edit' ? undefined : workspace.memory.reconcile,
+    settle,
+  );
 
   const activity = {
     id: randomUUID(),
@@ -114,7 +121,31 @@ export async function adoptMoved(
   return repointNotice(notices, adopted.repointed, adopted.notice);
 }
 
-function notesMessage(
+/** adopts before the native session starts, since adoption stages the whole worktree. `before` always lets the connection go on and leaves its failure in `failure`. */
+export function adoptionOnOpen(
+  workspace: Workspace,
+  scope: MemoryScope,
+  cwd: string,
+  root: string,
+  notice: (text: string) => void,
+) {
+  const adoption = {
+    failure: undefined as string | undefined,
+    before: async () => {
+      adoption.failure = await failureOf(
+        adoptMoved(workspace, scope, cwd, root).then(
+          (text) => text && notice(text),
+        ),
+      );
+
+      return true;
+    },
+  };
+
+  return adoption;
+}
+
+export function notesMessage(
   conversation: ConversationRecord,
   agent: string,
   run: string,

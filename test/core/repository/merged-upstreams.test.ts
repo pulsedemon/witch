@@ -11,7 +11,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test, vi } from 'vitest';
 import { deleteDirectBranch } from '../../../src/core/repository/branch-deletion.js';
 import { gitIn } from '../../../src/core/repository/checkout-git.js';
@@ -816,7 +816,7 @@ test('a checkout detached for a symbolic base still prunes at the fetched commit
   await assert.rejects(git(checkout, 'config', 'branch.feat/old.merge'));
 });
 
-test('a branch listing over the command buffer still permits deletion', async (t) => {
+test('a ref listing over the command buffer still permits deletion', async (t) => {
   const { root, checkout, tip } = await merged();
 
   if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
@@ -829,12 +829,10 @@ test('a branch listing over the command buffer still permits deletion', async (t
     root,
     ['--format=%(refname)'],
     `
-if (args.includes('refs/heads/')) {
-  writeFileSync(${JSON.stringify(listed)}, '');
-  const names = Array.from({ length: 5000 }, (_, i) => 'refs/heads/' + 'x'.repeat(210) + i);
-  process.stdout.write(names.join('\\n') + '\\n', () => process.exit(run(args).status ?? 1));
-  return;
-}
+writeFileSync(${JSON.stringify(listed)}, '');
+const names = Array.from({ length: 5000 }, (_, i) => 'refs/heads/' + 'x'.repeat(210) + i);
+process.stdout.write(names.join('\\n') + '\\n', () => process.exit(run(args).status ?? 1));
+return;
 `,
     () => deleteDirectBranch(gitIn(checkout), 'drop', tip),
   );
@@ -864,6 +862,112 @@ for (const leaf of ['topic', 'topic\u2028keep'])
 
     assert.equal(await git(checkout, 'rev-parse', `two/${leaf}`), tip);
     assert.deepEqual(await readFile(join(logs, 'one', leaf)), before);
+  });
+
+for (const ref of ['refs/remotes/origin/topic', 'refs/worktree/topic'])
+  test(`a linked checkout keeps only the branch sharing the log of ${ref}`, async (t) => {
+    const { checkout, launcher, tip } = await merged({}, [], true);
+
+    if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+      t.skip('requires loose reflogs');
+
+    await git(checkout, 'update-ref', '--create-reflog', ref, tip);
+
+    const log = await git(
+      checkout,
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-path',
+      'logs/' + ref,
+    );
+
+    await symlink(dirname(log), join(launcher, '.git/logs/refs/heads/local'));
+    await git(checkout, 'branch', 'local/topic', tip);
+    await git(checkout, 'branch', 'other/topic', tip);
+    const before = await readFile(log);
+    const repo = gitIn(checkout);
+
+    assert.equal(
+      await deleteDirectBranch(repo, 'local/topic', tip),
+      `it shares a reflog with ${ref}`,
+    );
+
+    assert.equal(await deleteDirectBranch(repo, 'other/topic', tip), undefined);
+    assert.equal(await git(checkout, 'branch', '--list', 'other/topic'), '');
+
+    assert.equal(
+      await git(checkout, 'rev-parse', 'refs/heads/local/topic'),
+      tip,
+    );
+
+    assert.equal(await git(checkout, 'rev-parse', ref), tip);
+    assert.deepEqual(await readFile(log), before);
+  });
+
+test('an invalid UTF-8 remote name does not own the replacement character log', async (t) => {
+  const { checkout, tip } = await merged();
+
+  if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+    t.skip('requires loose reflogs');
+
+  const logs = join(checkout, '.git/logs/refs');
+  const branch = 'local/\ufffd';
+
+  await writeFile(
+    join(checkout, '.git/packed-refs'),
+    Buffer.from(`${tip} refs/remotes/origin/\xff\n`, 'latin1'),
+  );
+
+  await symlink('../remotes/origin', join(logs, 'heads/local'));
+  await git(checkout, 'branch', branch, tip);
+
+  assert.ok(
+    (await git(checkout, 'for-each-ref', '--format=%(refname)'))
+      .split('\n')
+      .includes('refs/remotes/origin/\ufffd'),
+  );
+
+  assert.equal(
+    await deleteDirectBranch(gitIn(checkout), branch, tip),
+    undefined,
+  );
+
+  assert.equal(await git(checkout, 'branch', '--list', branch), '');
+});
+
+for (const leaf of ['drop', 'keep'])
+  test(`a case-folded remote symlink keeps only its own directory entry when pruning ${leaf}`, async (t) => {
+    const { checkout, tip } = await merged();
+
+    if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+      t.skip('requires loose reflogs');
+
+    const logs = join(checkout, '.git/logs/refs');
+    const origin = join(logs, 'remotes/origin');
+    const remote = 'refs/remotes/origin/Keep';
+    const branch = `local/${leaf}`;
+    const noLog = ['-c', 'core.logAllRefUpdates=false'];
+    await git(checkout, ...noLog, 'update-ref', remote, tip);
+    await git(checkout, ...noLog, 'branch', branch, tip);
+    await symlink('../remotes/origin', join(logs, 'heads/local'));
+    await symlink(join(logs, 'heads/feat/x'), join(origin, 'keep'));
+
+    if (!(await exists(join(origin, 'Keep'))))
+      t.skip('requires a case-insensitive volume');
+
+    await execute('ln', ['-P', join(origin, 'keep'), join(origin, 'drop')]);
+
+    assert.equal(
+      await deleteDirectBranch(gitIn(checkout), branch, tip),
+      leaf === 'keep' ? `it shares a reflog with ${remote}` : undefined,
+    );
+
+    assert.ok((await lstat(join(origin, 'keep'))).isSymbolicLink());
+
+    assert.equal(
+      await git(checkout, 'branch', '--list', branch),
+      leaf === 'keep' ? branch : '',
+    );
   });
 
 const shares = 'it shares a reflog with refs/heads/two/topic';
@@ -908,7 +1012,7 @@ require('node:fs').symlinkSync('one', ${JSON.stringify(join(logs, 'two'))});`
 
     const [word, count] =
       when === 'the reflog rescan'
-        ? ['refs/heads/', 1]
+        ? ['--format=%(refname)', 1]
         : ['--list', Number(when.at(-1)) - 1];
 
     const kept = await withGit(
@@ -967,11 +1071,9 @@ for (const [change, scan] of [
       root,
       ['--format=%(refname)'],
       `
-if (args.includes('refs/heads/')) {
-  const seen = existsSync(${JSON.stringify(scans)}) ? readFileSync(${JSON.stringify(scans)}, 'utf8').length : 0;
-  writeFileSync(${JSON.stringify(scans)}, 'x'.repeat(seen + 1));
-  if (seen === ${scan - 1} && run(${JSON.stringify(action)}).status !== 0) process.exit(1);
-}
+const seen = existsSync(${JSON.stringify(scans)}) ? readFileSync(${JSON.stringify(scans)}, 'utf8').length : 0;
+writeFileSync(${JSON.stringify(scans)}, 'x'.repeat(seen + 1));
+if (seen === ${scan - 1} && run(${JSON.stringify(action)}).status !== 0) process.exit(1);
 `,
       () =>
         deleteDirectBranch(gitIn(checkout), 'drop', tip, {
@@ -1094,33 +1196,46 @@ test('a read-only logs directory still permits deleting a nested branch', async 
   assert.equal(await git(checkout, 'branch', '--list', 'feat/drop'), '');
 });
 
-test('a branch whose reflog path nears the path limit can be deleted', async (t) => {
-  const { checkout, tip } = await merged();
+for (const linked of [false, true])
+  test(`pruning near the path limit with a ${linked ? 'hard-linked symlink' : 'regular log'}`, async (t) => {
+    const { checkout, tip } = await merged();
 
-  if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
-    t.skip('requires loose reflogs');
+    if ((await git(checkout, 'rev-parse', '--show-ref-format')) === 'reftable')
+      t.skip('requires loose reflogs');
 
-  // a 1,010-byte reflog path fits macOS PATH_MAX of 1,024 only without a 20-byte temporary directory component
-  const prefix = join(checkout, '.git', 'logs', 'refs', 'heads') + '/';
-  const available = 1010 - Buffer.byteLength(prefix);
-  const count = Math.ceil((available + 1) / 201);
-  const letters = available - (count - 1);
+    // adding a 14-byte probe component reaches macOS PATH_MAX of 1,024.
+    const prefix = join(checkout, '.git', 'logs', 'refs', 'heads') + '/';
+    const available = 1010 - Buffer.byteLength(prefix);
+    const count = Math.ceil((available + 1) / 201);
+    const letters = available - (count - 1);
 
-  const branch = Array.from({ length: count }, (_, i) =>
-    'b'.repeat(Math.floor(letters / count) + (i < letters % count ? 1 : 0)),
-  ).join('/');
+    const branch = Array.from({ length: count }, (_, i) =>
+      'b'.repeat(Math.floor(letters / count) + (i < letters % count ? 1 : 0)),
+    ).join('/');
 
-  assert.equal(Buffer.byteLength(prefix + branch), 1010);
-  await git(checkout, 'branch', branch, tip);
-  assert.ok(await exists(prefix + branch));
+    assert.equal(Buffer.byteLength(prefix + branch), 1010);
+    await git(checkout, 'branch', branch, tip);
+    const keep = branch.slice(0, -1) + 'c';
 
-  assert.equal(
-    await deleteDirectBranch(gitIn(checkout), branch, tip),
-    undefined,
-  );
+    if (linked) {
+      const noLog = ['-c', 'core.logAllRefUpdates=false'];
+      await git(checkout, ...noLog, 'branch', keep, tip);
+      await rm(prefix + branch);
+      await symlink(prefix + 'feat/x', prefix + branch);
+      await execute('ln', ['-P', prefix + branch, prefix + keep]);
+    }
 
-  assert.equal(await git(checkout, 'branch', '--list', branch), '');
-});
+    assert.ok(await exists(prefix + branch));
+
+    assert.equal(
+      await deleteDirectBranch(gitIn(checkout), branch, tip),
+      undefined,
+    );
+
+    assert.equal(await git(checkout, 'branch', '--list', branch), '');
+
+    if (linked) assert.ok((await lstat(prefix + keep)).isSymbolicLink());
+  });
 
 for (const leaf of ['drop', 'Drop'])
   test(`deleting one hard link leaves the other branch’s reflog intact when the log is named ${leaf}`, async (t) => {

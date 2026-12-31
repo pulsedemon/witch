@@ -1,5 +1,6 @@
 import { Refusal } from '../../errors.js';
 import { waitWhile } from '../snapshot.js';
+import type { SessionLink } from '../session-link.js';
 import type { SwitchHost } from '../switch-host.js';
 
 /** the saved transcript rows of one accepted `/model` choice: its acceptance, a waiting choice's turn to interrupting, then the first outcome, so each choice ends once. */
@@ -19,7 +20,7 @@ export class ChoiceRecord {
     return this.saved;
   }
 
-  /** the first call writes, and so does a waiting choice's first interrupt; any other later call, such as the retry after memory recovery, writes nothing. */
+  /** the first call writes, and so does a waiting choice's first interrupt; any other later call writes nothing. */
   accept(timing?: 'waits' | 'interrupts'): void {
     if (this.state === 'accepted' && this.waiting && timing === 'interrupts') {
       this.waiting = false;
@@ -64,13 +65,49 @@ export class ChoiceRecord {
   }
 }
 
+function interruptOnWork(link: SessionLink, wake: () => boolean) {
+  const { ownedFamiliars } = link;
+  let admissions = ownedFamiliars.unblockedCarriers;
+  ownedFamiliars.armCarrierWakes();
+
+  return {
+    wake,
+    observe() {
+      if (
+        !ownedFamiliars.publishingAdmission &&
+        (ownedFamiliars.registering ||
+          ownedFamiliars.carrierWakeSince(admissions)) &&
+        !link.canInterrupt()
+      ) {
+        ownedFamiliars.cancelCarrierWakes();
+        admissions = ownedFamiliars.unblockedCarriers;
+      }
+    },
+    ready() {
+      if (ownedFamiliars.switchWaiting) return false;
+
+      if (
+        (link.switchWork || ownedFamiliars.carrierWakeSince(admissions)) &&
+        wake()
+      )
+        return true;
+
+      admissions = ownedFamiliars.unblockedCarriers;
+
+      return false;
+    },
+  };
+}
+
+export type RouteWake = ReturnType<typeof interruptOnWork>;
+
 export async function waitForWork(
   host: SwitchHost,
   record: ChoiceRecord | undefined,
   work: (Promise<unknown> | undefined)[],
   current: () => boolean,
   ready: () => boolean,
-  interrupt?: () => boolean,
+  interrupt?: RouteWake,
 ): Promise<boolean> {
   const settled = Promise.allSettled(work);
 
@@ -78,10 +115,9 @@ export async function waitForWork(
     const eligible = Promise.withResolvers<void>();
 
     const check = () => {
-      if (current() && interrupt()) eligible.resolve();
+      if (current() && interrupt.ready()) eligible.resolve();
     };
 
-    // registration publishes the familiar before filling the command slot
     const unsubscribe = host.subscribe(() => queueMicrotask(check));
 
     try {
@@ -89,7 +125,7 @@ export async function waitForWork(
 
       if (await Promise.race([settled, eligible.promise])) break;
 
-      if (current() && interrupt()) return true;
+      if (current() && interrupt.ready()) return true;
     } finally {
       unsubscribe();
     }
@@ -113,21 +149,37 @@ export async function waitForWork(
   return current();
 }
 
-/** whether a choice interrupts; a wake that loses its eligibility before the switch starts waits again while the operation runs. */
-export async function interrupts(
+/** start the chosen route before another native update can invalidate it. */
+export async function routeChoice<T>(
   interrupt: (() => boolean) | undefined,
-  released: () => Promise<boolean>,
-  running: () => boolean,
-): Promise<boolean> {
-  let active = !!interrupt?.();
+  released: (work?: RouteWake) => Promise<boolean>,
+  blocked: () => boolean,
+  start: (active: boolean) => T,
+  source?: {
+    link: SessionLink;
+    subscribe: SwitchHost['subscribe'];
+    hasTask: () => boolean;
+  },
+): Promise<T> {
+  const work = source && interrupt && interruptOnWork(source.link, interrupt);
+  // native updates can start and end a blocker while the release is resolving
+  const unsubscribe = work && source.subscribe(work.observe);
 
-  while (!active) {
-    if (!(await released())) throw new Refusal('Model change canceled');
+  try {
+    if (interrupt?.()) return start(true);
 
-    active = !!interrupt?.();
+    for (;;) {
+      work?.observe();
 
-    if (!interrupt || !running()) return active;
+      if (!(await released(work))) throw new Refusal('Model change canceled');
+
+      const ready = work && source.hasTask() ? work.ready() : interrupt?.();
+
+      if (ready) return start(true);
+
+      if (!interrupt || !blocked()) return start(false);
+    }
+  } finally {
+    unsubscribe?.();
   }
-
-  return true;
 }

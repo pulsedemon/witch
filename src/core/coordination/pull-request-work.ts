@@ -1,3 +1,4 @@
+import type { PullRequest } from '../repository/pull-requests.js';
 import type { ConversationRecord } from '../state.js';
 import {
   claimReference,
@@ -20,10 +21,18 @@ export function openedPullRequest(reference: string): string {
 }
 
 export class PullRequestWork {
+  /** when this process first registered each pull request, by conversation. a registration it didn't witness has no entry. */
+  private readonly registered = new Map<string, number>();
+
   constructor(
     private readonly record: () => ConversationRecord | undefined,
     private readonly save: (retryable?: boolean) => Promise<void>,
   ) {}
+
+  readOpenedPullRequest?: (
+    url: string,
+    signal: AbortSignal,
+  ) => Promise<PullRequest>;
 
   private work(claim: TaskClaim | undefined): Work | undefined {
     const record = this.record();
@@ -42,6 +51,30 @@ export class PullRequestWork {
     return Object.entries(work.items).flatMap(([reference, item]) =>
       item.opened && claim.references.includes(reference) ? [item.opened] : [],
     );
+  }
+
+  /** only the first registration can establish an upper bound on the branch's creation time. */
+  fresh(project: string, reference: string): boolean {
+    const key = taskReference(reference, project);
+    const record = this.record();
+
+    return (
+      !record?.taskWork?.items[key]?.opened &&
+      !record?.previouslyOpenedPullRequests?.includes(key) &&
+      !this.blocked(key)
+    );
+  }
+
+  /** records the registration this process just made. */
+  witness(conversation: string, identity: string, at: number): void {
+    const key = `${conversation}\n${identity}`;
+
+    if (!this.registered.has(key)) this.registered.set(key, at);
+  }
+
+  /** when this process registered the pull request. */
+  registeredAt(conversation: string, identity: string): number | undefined {
+    return this.registered.get(`${conversation}\n${identity}`);
   }
 
   /** the one expired opened item whose references can be restored without its original project. */
@@ -207,12 +240,25 @@ export class PullRequestWork {
       opened: opened ?? existing?.opened,
     };
 
+    // a new claim can displace expired work or clear a release without making the pr new again
+    const priorOpeners = new Set(record.previouslyOpenedPullRequests);
+
+    if (record.taskWork && record.taskWork !== work)
+      for (const [reference, item] of Object.entries(record.taskWork.items))
+        if (item.opened) priorOpeners.add(reference);
+
     record.taskWork = work;
 
-    if (record.releasedPullRequests?.includes(key))
+    if (record.releasedPullRequests?.includes(key)) {
+      priorOpeners.add(key);
+
       record.releasedPullRequests = record.releasedPullRequests.filter(
         (reference) => reference !== key,
       );
+    }
+
+    if (priorOpeners.size)
+      record.previouslyOpenedPullRequests = [...priorOpeners];
 
     await this.save();
   }

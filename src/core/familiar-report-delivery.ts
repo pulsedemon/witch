@@ -74,7 +74,15 @@ export async function deliverFamiliarReport(
         let outcome: ReportDelivery;
 
         try {
-          outcome = await session.steerReport(text);
+          outcome = await turns.reports.steer(
+            activity?.id,
+            session.info.id,
+            entry,
+            async () =>
+              eligible() && !checking.aborted
+                ? session.steerReport!(text)
+                : 'unread',
+          );
         } catch {
           outcome = 'unconfirmed';
         }

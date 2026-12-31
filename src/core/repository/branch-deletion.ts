@@ -1,20 +1,25 @@
+import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
-import { existsSync, type BigIntStats } from 'node:fs';
+import { constants, existsSync, type BigIntStats, type Dirent } from 'node:fs';
 import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
+  readlink,
   realpath,
   rm,
+  rmdir,
   stat,
   symlink,
   writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, join, relative } from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
 import type { Readable } from 'node:stream';
+import { shownPath } from '../../paths.js';
 import { gone, unlessGone } from '../../persistence/json.js';
+import { sameEntry } from './branch-operations.js';
 import {
   branchHeld,
   checkObjectId,
@@ -25,6 +30,10 @@ import {
   unlessExit1,
 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
+import { branchTarget, headGit } from './branch-refs.js';
+import type { PullRequest } from './pull-requests.js';
+import { readRegisteredHead } from './registered-head.js';
+import type { RegisteredHead } from './registered-head.js';
 import { holdRef, transactRefs } from './ref-transaction.js';
 import { streamCommand } from './command.js';
 import { gitEnv } from './repository.js';
@@ -129,9 +138,12 @@ async function baseLockAliases(git: Git, base: string, refs: string[]) {
 }
 
 /** Git can name a blocker that for-each-ref omits, including a dangling symref in reftable. */
-async function blockingBranch(git: Git, name: string, error: unknown) {
-  const diagnostic = String((error as { stderr?: string })?.stderr ?? '');
-
+export async function blockingBranch(
+  git: Git,
+  name: string,
+  diagnostic: string,
+  present = siblingPresent,
+) {
   const hint = /'refs\/heads\/([^ ]+)' exists; cannot create '/.exec(
     diagnostic,
   )?.[1];
@@ -139,7 +151,18 @@ async function blockingBranch(git: Git, name: string, error: unknown) {
   if (hint && (hint.startsWith(name + '/') || name.startsWith(hint + '/'))) {
     await git('check-ref-format', `refs/heads/${hint}`);
 
-    if (await siblingPresent(git, hint)) return hint;
+    if (await present(git, hint)) return hint;
+  }
+
+  // a parent stored as a symlink can give only a directory creation error
+  for (
+    let end = name.lastIndexOf('/');
+    end > 0;
+    end = name.lastIndexOf('/', end - 1)
+  ) {
+    const parent = name.slice(0, end);
+
+    if (await present(git, parent)) return parent;
   }
 
   // APFS can resolve a different spelling and Git reports only a nonempty directory.
@@ -160,7 +183,7 @@ async function blockingBranch(git: Git, name: string, error: unknown) {
         git('check-ref-format', `refs/heads/${child}`).then(() => true),
         false,
       )) &&
-      (await siblingPresent(git, child))
+      (await present(git, child))
     )
       return child;
   }
@@ -239,7 +262,8 @@ async function holdBranchName(
 
     if (started) throw error;
 
-    const blocker = await blockingBranch(git, name, error);
+    const diagnostic = String((error as { stderr?: string })?.stderr ?? '');
+    const blocker = await blockingBranch(git, name, diagnostic);
 
     if (!blocker) throw error;
 
@@ -263,27 +287,36 @@ const reachable = <T>(read: Promise<T>) =>
     throw error;
   });
 
-const identity = async (path: string) => {
+const identity = async (path: string | Buffer) => {
   const found = await reachable(stat(path, { bigint: true }));
 
   return found && `${found.dev}:${found.ino}`;
 };
 
-/** Git's LF-delimited records; `readline` also splits at U+2028 and U+2029, which refnames may hold. */
+/** latin1 keeps one character per byte, including refnames that aren't UTF-8. */
 async function* records(output: Readable) {
-  const decoder = new StringDecoder('utf8');
   let rest = '';
 
   for await (const chunk of output) {
-    const lines = (rest + decoder.write(chunk as Buffer)).split('\n');
+    const lines = (rest + (chunk as Buffer).toString('latin1')).split('\n');
     rest = lines.pop()!;
     yield* lines;
   }
 
-  rest += decoder.end();
-
   if (rest) yield rest;
 }
+
+const perWorktree = /^refs\/(?:bisect|rewritten|worktree)\//;
+
+type Kind = Pick<Dirent, 'isFile' | 'isDirectory' | 'isSymbolicLink'>;
+
+const bytes = (path: string) => Buffer.from(path, 'latin1');
+
+const privateRef = (name: string) =>
+  /^[A-Z_-]+$/.test(name) || perWorktree.test(name);
+
+const ownerName = (name: Buffer) =>
+  isUtf8(name) ? name.toString() : shownPath(name);
 
 const mark = (found: BigIntStats | undefined) =>
   found && `${found.dev}:${found.ino}:${found.size}:${found.ctimeNs}`;
@@ -296,15 +329,17 @@ const reflogMark = async (path: string, entry: BigIntStats | undefined) =>
   `${mark(entry)}|${entry?.isSymbolicLink() ? mark(await reachable(stat(path, { bigint: true }))) : ''}`;
 
 /**
- * `owner` is the branch whose loose reflog is the directory entry Git unlinks for `ref`, through a case-insensitive name
+ * `owner` is the ref whose loose reflog is the directory entry Git unlinks for `ref`, through a case-insensitive name
  * or a symlinked parent. separate hard links to that entry's inode keep their own entries, so they don't count.
- * `unchanged` reads the entry again, so a sibling created after the scan read it still keeps the branch.
+ * a parent swap can make two refs share a reflog without changing the entry itself.
  */
 async function sharedReflog(
   git: Git,
   ref: string,
+  width: number,
 ): Promise<{ owner?: string; unchanged: () => Promise<boolean> }> {
-  const logs = join(await commonDirectory(git), 'logs');
+  const gitDirectory = await commonDirectory(git);
+  const logs = join(gitDirectory, 'logs');
   const path = join(logs, ref);
   const look = async () => reachable(lstat(path, { bigint: true }));
   const entry = await look();
@@ -318,33 +353,76 @@ async function sharedReflog(
   // firmlinks give one directory two canonical paths, so parents compare by identity
   const parent = await identity(dirname(path));
   const parents = new Map<string, Promise<string | undefined>>();
-  let listed: Promise<Set<string> | undefined> | undefined;
+  const target = Buffer.from(ref);
+  const listedTarget = target.toString('latin1');
+  const common = Buffer.from(logs + '/');
+  let local: typeof common | undefined;
 
-  /** whether `other` is a separate hard link. when that can't be settled, the entry counts as shared. */
-  const separate = async (other: string) => {
+  /** compare names on the parent volume without following either hard-linked symlink. */
+  const separate = async (other: Buffer) => {
     if (entry.nlink === 1n) return false;
 
-    // macOS `realpath` returns the stored spelling, so a case alias resolves to the same path
     if (!entry.isSymbolicLink()) {
       const [mine, theirs] = await Promise.all(
-        [path, other].map((link) => reachable(realpath(link))),
+        [path, other].map((link) =>
+          reachable(realpath(link, { encoding: 'buffer' })),
+        ),
       );
 
-      return !!mine && !!theirs && mine !== theirs;
+      if (!mine || !theirs || mine.equals(theirs)) return false;
+
+      const minePath = mine.toString('latin1');
+      const theirPath = theirs.toString('latin1');
+
+      if (basename(minePath) !== basename(theirPath)) return true;
+
+      // a parent link can be retargeted while its cached identity still matches.
+      const [here, there] = await Promise.all(
+        [minePath, theirPath].map((resolved) =>
+          identity(Buffer.from(dirname(resolved), 'latin1')),
+        ),
+      );
+
+      return here !== undefined && there !== undefined && here !== there;
     }
 
-    // a symlink's stored name can only be read from its directory
-    listed ??= reachable(readdir(dirname(path))).then(
-      (names) => names && new Set(names),
-    );
+    // keep the probe prefix shorter than logs/refs/heads/ when the log shares Git's volume.
+    const root =
+      (await stat(gitDirectory, { bigint: true })).dev === entry.dev
+        ? gitDirectory
+        : dirname(path);
 
-    const names = await listed;
-    const [mine, theirs] = [basename(path), basename(other)];
+    const probe = await mkdtemp(join(root, '.witch-'));
+    const mine = join(probe, basename(path));
 
-    return !!names && mine !== theirs && names.has(mine) && names.has(theirs);
+    try {
+      await mkdir(mine);
+
+      try {
+        const leaf = other.subarray(other.lastIndexOf('/'));
+
+        return !(await unlessGone(
+          lstat(Buffer.concat([Buffer.from(probe), leaf])),
+        ));
+      } finally {
+        await rmdir(mine);
+      }
+    } finally {
+      await rmdir(probe);
+    }
   };
 
-  const args = ['for-each-ref', '--format=%(refname)', 'refs/heads/'];
+  const sameLog = async (other: Buffer) => {
+    const found = await reachable(lstat(other, { bigint: true }));
+
+    return (
+      found?.dev === entry.dev &&
+      found.ino === entry.ino &&
+      !(await separate(other))
+    );
+  };
+
+  const args = ['for-each-ref', '--format=%(refname)'];
 
   const read = streamCommand('git', args, {
     cwd: git.cwd,
@@ -356,24 +434,29 @@ async function sharedReflog(
   read.input.end();
 
   try {
-    for await (const head of records(read.output)) {
-      if (head === ref) continue;
+    for await (const candidate of records(read.output)) {
+      if (candidate === listedTarget) continue;
 
-      const other = join(logs, head);
-      const directory = dirname(other);
+      let root = common;
 
-      if (!parents.has(directory)) parents.set(directory, identity(directory));
+      if (perWorktree.test(candidate)) {
+        local ??= Buffer.from(
+          join(await git('rev-parse', '--absolute-git-dir'), 'logs') + '/',
+        );
 
-      if ((await parents.get(directory)) !== parent) continue;
+        root = local;
+      }
 
-      const found = await reachable(lstat(other, { bigint: true }));
+      const name = Buffer.from(candidate, 'latin1');
+      const other = Buffer.concat([root, name]);
+      const directory = other.subarray(0, other.lastIndexOf('/'));
+      const key = directory.toString('latin1');
 
-      if (
-        found?.dev === entry.dev &&
-        found.ino === entry.ino &&
-        !(await separate(other))
-      )
-        return { owner: head, unchanged };
+      if (!parents.has(key)) parents.set(key, identity(directory));
+
+      if ((await parents.get(key)) !== parent) continue;
+
+      if (await sameLog(other)) return { owner: ownerName(name), unchanged };
     }
 
     await read.finished;
@@ -381,14 +464,273 @@ async function sharedReflog(
     await read.close();
   }
 
-  return { unchanged };
+  const owner =
+    (await looseOwner(
+      gitDirectory,
+      target,
+      width,
+      parent,
+      sameLog,
+      git.signal,
+    )) ?? (await linkedOwner(gitDirectory, target, width));
+
+  return { owner, unchanged };
+}
+
+/** undefined once the link is gone or another process replaced it with another kind of entry. */
+const linkText = (path: Buffer) =>
+  readlink(path).catch((error: unknown) => {
+    if (gone(error) || (error as NodeJS.ErrnoException).code === 'EINVAL')
+      return undefined;
+
+    throw error;
+  });
+
+/** Git omits a malformed loose ref, and outside refs/ a matching name can be an administrative file such as config. */
+async function hasRefContents(path: Buffer, width: number) {
+  const file = await unlessGone(
+    open(path, constants.O_RDONLY | constants.O_NONBLOCK),
+  );
+
+  if (!file) return false;
+
+  try {
+    const header = Buffer.alloc(width + 1);
+    const { bytesRead } = await file.read(header);
+
+    // Git reads `ref:` exactly but object IDs in either case, at the repository's own width.
+    return new RegExp(`^(?:ref:|[\\da-fA-F]{${width}}(?:\\s|$))`).test(
+      header.toString('latin1', 0, bytesRead),
+    );
+  } finally {
+    await file.close();
+  }
+}
+
+/** a dangling symref or another worktree's private ref can reach the log through a link on either side. */
+async function looseOwner(
+  common: string,
+  target: Buffer,
+  width: number,
+  parent: string | undefined,
+  sameLog: (path: Buffer) => Promise<boolean>,
+  signal?: AbortSignal,
+) {
+  const root = Buffer.from(common).toString('latin1');
+  const ancestors = new Set<string>();
+  const leafOf = target.subarray(target.lastIndexOf('/') + 1);
+  const targetLeaf = leafOf.toString('latin1');
+
+  async function search(
+    admin: string,
+    prefix: string,
+    directory: string,
+  ): Promise<string | undefined> {
+    signal?.throwIfAborted();
+    const logs = join(admin, 'logs', directory);
+    const logId = await identity(bytes(logs + '/'));
+
+    if (!logId) return;
+
+    const refs = bytes(join(admin, directory));
+    const refId = await identity(refs);
+
+    if (!refId) return;
+
+    // different loose directories can share a log root, and directory links can lead back to an ancestor.
+    const pair = refId + '/' + logId;
+
+    if (ancestors.has(pair)) return;
+
+    ancestors.add(pair);
+
+    const entries: { name: Buffer; kind: Kind }[] = (
+      (await unlessGone(
+        readdir(refs, { encoding: 'buffer', withFileTypes: true }),
+      )) ?? []
+    ).map((entry) => ({ name: entry.name, kind: entry }));
+
+    // case-insensitive refs answer to the target's log leaf under another stored spelling.
+    if (logId === parent && !entries.some(({ name }) => name.equals(leafOf))) {
+      const kind = await reachable(
+        lstat(bytes(join(admin, directory, targetLeaf))),
+      );
+
+      if (kind && !kind.isDirectory()) entries.push({ name: leafOf, kind });
+    }
+
+    for (const { name: stored, kind: entry } of entries) {
+      signal?.throwIfAborted();
+
+      if (logId !== parent && entry.isFile()) continue;
+
+      const leaf = stored.toString('latin1');
+
+      if (leaf.startsWith('.') || leaf.endsWith('.lock')) continue;
+
+      const name = join(directory, leaf);
+      const path = bytes(join(admin, name));
+      const link = entry.isSymbolicLink();
+      const symbolic = link && (await linkText(path))?.startsWith('refs/');
+      // Git lists through a directory link whatever its text says.
+      const file = link ? await reachable(stat(path)) : entry;
+
+      if (file?.isDirectory()) {
+        if (admin === root || name === 'refs' || perWorktree.test(name + '/')) {
+          const owner = await search(admin, prefix, name);
+
+          if (owner) return owner;
+        }
+
+        if (!symbolic) continue;
+      }
+
+      if (logId !== parent || (!symbolic && !file?.isFile())) continue;
+
+      const local = privateRef(name);
+
+      if (admin !== root && !local) continue;
+
+      const candidate = bytes(name);
+
+      if (candidate.equals(target)) continue;
+
+      const qualified = /^(?:main-worktree|worktrees\/[^/]+)\/(.+)$/s.exec(
+        name,
+      );
+
+      if (qualified && privateRef(qualified[1]!)) continue;
+
+      if (!(await sameLog(bytes(join(logs, leaf))))) continue;
+
+      // Git can list a composed target whose loose filename is decomposed.
+      if (admin === root && (await sameEntry(common, target, candidate)))
+        continue;
+
+      if (!symbolic && !(await hasRefContents(path, width))) continue;
+
+      return ownerName(local ? bytes(prefix + name) : candidate);
+    }
+
+    ancestors.delete(pair);
+  }
+
+  const owner = await search(root, 'main-worktree/', '');
+
+  if (owner) return owner;
+
+  const worktrees = join(root, 'worktrees');
+
+  const ids = await unlessGone(
+    readdir(bytes(worktrees), { encoding: 'buffer' }),
+  );
+
+  for (const id of ids ?? []) {
+    const name = id.toString('latin1');
+
+    const found = await search(
+      join(worktrees, name),
+      'worktrees/' + name + '/',
+      '',
+    );
+
+    if (found) return found;
+  }
+}
+
+/**
+ * the ref whose own log path is the entry `target` reaches through a symlinked log directory. resolving that directory
+ * and opening the ref by the target's spelling also finds refs whose stored names fold differently from their logs.
+ */
+async function linkedOwner(common: string, target: Buffer, width: number) {
+  const root = Buffer.from(common).toString('latin1');
+  const logs = join(root, 'logs');
+  const ref = target.toString('latin1');
+  const parts = ref.split('/');
+  let linked = false;
+
+  for (let end = 1; end < parts.length && !linked; end++)
+    linked = !!(
+      await reachable(lstat(bytes(join(logs, ...parts.slice(0, end)))))
+    )?.isSymbolicLink();
+
+  if (!linked) return undefined;
+
+  const resolved = await reachable(
+    realpath(bytes(join(logs, dirname(ref))), { encoding: 'buffer' }),
+  );
+
+  if (!resolved) return undefined;
+
+  // the main worktree's private refs share the common directory
+  const roots = new Map([
+    [await identity(bytes(logs)), { refs: root, prefix: 'main-worktree/' }],
+  ]);
+
+  const worktrees = join(root, 'worktrees');
+
+  for (const id of (await unlessGone(
+    readdir(bytes(worktrees), { encoding: 'buffer' }),
+  )) ?? []) {
+    const refs = join(worktrees, id.toString('latin1'));
+
+    roots.set(await identity(bytes(join(refs, 'logs'))), {
+      refs,
+      prefix: `worktrees/${id.toString('latin1')}/`,
+    });
+  }
+
+  roots.delete(undefined);
+  const location = resolved.toString('latin1');
+  let base = location;
+  let found = roots.get(await identity(bytes(base)));
+
+  while (!found) {
+    if (base === dirname(base)) return undefined;
+
+    base = dirname(base);
+    found = roots.get(await identity(bytes(base)));
+  }
+
+  const below = location.slice(base.length + 1);
+  const name = below ? `${below}/${basename(ref)}` : basename(ref);
+  const shared = name.startsWith('refs/') && !perWorktree.test(name);
+
+  // Git logs a worktree's private refs and root refs such as HEAD in its own directory, the rest in the common one
+  if (shared ? found.prefix !== 'main-worktree/' : !privateRef(name))
+    return undefined;
+
+  const candidate = bytes(name);
+
+  if (
+    shared &&
+    (candidate.equals(target) || (await sameEntry(common, target, candidate)))
+  )
+    return undefined;
+
+  const loose = bytes(join(found.refs, name));
+  const file = await reachable(lstat(loose));
+
+  if (!file || file.isDirectory()) return undefined;
+
+  // Git reads refs/... links as symbolic refs even when their filesystem targets are missing.
+  const symbolic =
+    file.isSymbolicLink() && (await linkText(loose))?.startsWith('refs/');
+
+  if (
+    !symbolic &&
+    (!(await reachable(stat(loose)))?.isFile() ||
+      !(await hasRefContents(loose, width)))
+  )
+    return undefined;
+
+  return ownerName(shared ? candidate : bytes(found.prefix + name));
 }
 
 /**
  * deletes `branch` at `commit`, or returns why it stays. `config` is the digest from the caller's own checks.
- * the transaction leaves config and other worktrees' HEADs unlocked, so each is rechecked across the other's read.
- * config changes during the reflog rescan and the last `branchHeld` read go unseen, and so does a sibling that starts sharing
- * the reflog after the rescan passes it without appending to the entry, or after the entry's last read.
+ * config and other worktrees' HEADs stay unlocked and can change after their last reads.
+ * reflog paths can also change after their last reads.
  * the promise rejects when a worktree check finds the branch held.
  */
 export async function deleteDirectBranch(
@@ -401,16 +743,19 @@ export async function deleteDirectBranch(
     base,
     approve,
     config,
+    request,
   }: {
+    request?: PullRequest;
     upstream?: string;
     tip?: string;
     base?: { head: string; branch: string; detached?: boolean };
     approve?: () => Promise<string | undefined>;
     config?: string;
   } = {},
-  prepared?: () => void,
+  prepared?: (registered: RegisteredHead | undefined) => void,
 ): Promise<string | undefined> {
   const ref = `refs/heads/${branch}`;
+  const read = base ? git : headGit(git, branch);
   await git('check-ref-format', ref);
   checkObjectId(commit);
   let guard: readonly [string, string] | undefined;
@@ -419,7 +764,7 @@ export async function deleteDirectBranch(
     await git('check-ref-format', upstream);
 
     // a locked parent or descendant prevents Git from creating the missing ref
-    guard = (tip ? undefined : await conflictingRef(git, upstream)) ?? [
+    guard = (tip ? undefined : await conflictingRef(read, upstream)) ?? [
       upstream,
       tip ?? '0'.repeat(commit.length),
     ];
@@ -461,7 +806,7 @@ export async function deleteDirectBranch(
       commands.push('option no-deref', `verify ${target} ${oid}`);
   }
 
-  const problem = async () => {
+  const check = async () => {
     if (base) {
       const target = await unlessExit1<string | undefined>(
         git('symbolic-ref', '--quiet', '--no-recurse', 'HEAD'),
@@ -491,7 +836,10 @@ export async function deleteDirectBranch(
         return 'its upstream changed';
     }
 
-    if (await symbolicTarget(git, branch)) return `${branch} is a symbolic ref`;
+    // pruning supplies the base. the pr branch uses the exact spelling verified before deletion.
+    const target = base ? symbolicTarget : branchTarget;
+
+    if (await target(git, branch)) return `${branch} is a symbolic ref`;
 
     const changed = 'Git config changed while its deletion was checked';
 
@@ -504,11 +852,21 @@ export async function deleteDirectBranch(
 
     if (rejected) return rejected;
 
+    const registered = await readRegisteredHead(
+      git,
+      branch,
+      commit,
+      request,
+      'prepared',
+    );
+
+    if (registered === false) return 'its branch or remote changed';
+
     if (
       upstream &&
-      ((await git('for-each-ref', '--format=%(upstream)', ref)) !== upstream ||
-        (await unlessExit1(git('symbolic-ref', '--quiet', upstream), '')) ||
-        (!tip && (await refExists(git, upstream))))
+      ((await read('for-each-ref', '--format=%(upstream)', ref)) !== upstream ||
+        (await unlessExit1(read('symbolic-ref', '--quiet', upstream), '')) ||
+        (!tip && (await refExists(read, upstream))))
     )
       return 'its upstream changed';
 
@@ -517,28 +875,55 @@ export async function deleteDirectBranch(
 
     if (await configChanged()) return changed;
 
-    if (await branchHeld(git, branch))
-      throw new Error(`branch ${branch} is held by a worktree`);
+    const checkWorktrees = async () => {
+      if (await branchHeld(read, branch))
+        throw new Error(`branch ${branch} is held by a worktree`);
+    };
 
+    await checkWorktrees();
     // the digest after the first scan covers config changes during it, and the rescan covers sharing during that digest
-    const reflog = await sharedReflog(git, ref);
+    const reflog = await sharedReflog(git, ref, commit.length);
 
     if (reflog.owner) return `it shares a reflog with ${reflog.owner}`;
 
     if (await configChanged()) return changed;
 
-    const rescan = await sharedReflog(git, ref);
+    const changedLog = 'its reflog changed while its deletion was checked';
+    const rescan = await sharedReflog(git, ref, commit.length);
 
-    if (rescan.owner) return `it shares a reflog with ${rescan.owner}`;
+    // the loose search can see a sibling created after Git listed the refs.
+    if (rescan.owner)
+      return (await rescan.unchanged())
+        ? `it shares a reflog with ${rescan.owner}`
+        : changedLog;
 
-    if (!(await reflog.unchanged()))
-      return 'its reflog changed while its deletion was checked';
+    if (before !== undefined) {
+      if (!(await reflog.unchanged())) return changedLog;
+
+      // Git replaces the local config on a tracking change. watch it across the last owner scan.
+      const local = await gitPath(git, 'config');
+
+      const stamp = async () =>
+        mark(await unlessGone(stat(local, { bigint: true })));
+
+      const prior = await stamp();
+
+      if (await configChanged()) return changed;
+
+      await checkWorktrees();
+
+      if ((await sharedReflog(git, ref, commit.length)).owner)
+        return changedLog;
+
+      if ((await stamp()) !== prior) return changed;
+    }
+
+    if (!(await reflog.unchanged())) return changedLog;
 
     // last, so a worktree that takes the branch during the reflog reads still keeps it
-    if (await branchHeld(git, branch))
-      throw new Error(`branch ${branch} is held by a worktree`);
+    await checkWorktrees();
 
-    return undefined;
+    return registered;
   };
 
   let kept: string | undefined;
@@ -548,12 +933,16 @@ export async function deleteDirectBranch(
       git,
       commands,
       async () => {
-        kept = await problem();
+        const result = await check();
 
-        if (kept) return false;
+        if (typeof result === 'string') {
+          kept = result;
+
+          return false;
+        }
 
         git.signal?.throwIfAborted();
-        prepared?.();
+        prepared?.(result);
 
         return true;
       },

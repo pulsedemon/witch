@@ -181,7 +181,6 @@ export async function idleClaude(
   await emit(state('idle'));
   await initial;
 
-  // a run that starts while the first turn still settles is left for recovery
   await eventually(
     'idle after the first turn',
     () => coordinator.snapshot.phase === 'idle',
@@ -190,34 +189,26 @@ export async function idleClaude(
   const [, notes] = await coordinator.memoryDirectories();
   // the coordinator replaces its workspace only on opening a conversation, so its spies stay with this test
   const workspace = coordinator['workspace']!;
+  const status = workspace.status.bind(workspace);
 
-  // isClean starts isDirty after exists resolves. a clean read at the end can finish without a snapshot.
-  const observe = (method: 'exists' | 'isDirty') => {
-    const read = workspace[method].bind(workspace);
+  const reads = vi.spyOn(workspace, 'status').mockImplementation(() =>
+    status().finally(() => {
+      for (const notify of reading) notify();
+    }),
+  );
 
-    return vi.spyOn(workspace, method).mockImplementation(() =>
-      read().finally(() => {
-        for (const notify of reading) notify();
-      }),
-    );
-  };
-
-  observe('exists');
-  const reads = observe('isDirty');
-
-  /** starts a run with no turn open and waits for the coordinator's read of the worktree at its start. */
+  /** starts a run with no turn open and waits for its initial worktree status if attribution is eligible. */
   const run = async () => {
+    // the idle snapshot can arrive before the preceding save releases its task
+    if (coordinator.snapshot.phase === 'idle')
+      await reached(async () => coordinator['task']);
+
     const read = reads.mock.calls.length;
     await emit(state('running'));
-    const current = coordinator['runs'].current;
-    assert.ok(current);
-    await reached(() => current.clean);
-    // the coordinator turns a failed read into a dirty start. let the test see the original failure.
-    const settled = reads.mock.settledResults[read];
+    const result = reads.mock.results[read];
+    assert.equal(coordinator.snapshot.nativeRunning, true);
 
-    if (settled?.type === 'rejected') throw settled.value;
-
-    assert.equal(settled?.type, 'fulfilled');
+    if (result?.type === 'return') await reached(() => result.value);
   };
 
   const published = () => memory.resolve(main);
@@ -282,27 +273,10 @@ export async function idleClaude(
     return reopened;
   };
 
-  /** the reasons notices give for notes a self-started run left unsaved. */
-  const unsaved = () =>
-    coordinator.snapshot.items.flatMap(({ kind, text }) => {
-      const reason =
-        kind === 'notice' &&
-        /^Claude Code's notes from its own run wait for recovery: (.*)\.$/.exec(
-          text,
-        )?.[1];
-
-      return reason ? [reason] : [];
-    });
-
-  /** the message of the commit an accepted recovery put on `main`. */
-  const recovered = async () =>
-    (
-      await memory.git(memory.root, ['log', '-1', '--format=%B', main])
-    ).trimEnd();
-
   return {
     coordinator,
     memory,
+    cwd: source.cwd,
     /** whether the latest Claude session is told to refuse the tool calls no turn owns while memory settles. */
     settling: () => !!memorySettling?.(),
     emit,
@@ -322,7 +296,5 @@ export async function idleClaude(
     children: source.children,
     close,
     reopen,
-    recovered,
-    unsaved,
   };
 }

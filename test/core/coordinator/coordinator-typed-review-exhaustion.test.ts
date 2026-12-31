@@ -415,10 +415,10 @@ test("a typed correction's handoff after a background refusal checks the checkou
 
   await exitExhaustedSource(h);
 
-  // each check runs at idle, and an operation that takes the phase during a switch's check fails the switch
   assert.deepEqual(seen, [
     'idle, automatic',
     'idle, automatic',
+    'switching, automatic',
     'idle, automatic',
   ]);
 
@@ -507,27 +507,26 @@ test('a background refusal taken through an Escape hold switches nothing when th
 test('queued input waits for the typed switch to recheck the checkout after memory recovery', async (t) => {
   const h = await refused(t, { memory: true });
   holdSwitchForMemory(h);
-  await typed(h);
-
-  await when(
-    h.coordinator,
-    () =>
-      h.coordinator.snapshot.phase === 'recovery' &&
-      !h.coordinator.snapshot.automatic,
-  );
-
   const check = binding.reviewCheckoutLost;
+  let queued = false;
 
-  vi.spyOn(binding, 'reviewCheckoutLost').mockImplementationOnce(
+  vi.spyOn(binding, 'reviewCheckoutLost').mockImplementation(
     async (...args) => {
-      await h.coordinator.send('Queued');
+      if (
+        !queued &&
+        h.notices().some((text) => text.includes('Using accepted memory.'))
+      ) {
+        queued = true;
+        await h.coordinator.send('Queued');
+      }
 
       return check(...args);
     },
   );
 
-  await h.coordinator.recoverMemory('accept');
+  await typed(h);
   await settled(h);
+  assert.equal(queued, true);
 
   assert.deepEqual(
     h.codex.inputs.map(({ prompt, purpose }) =>

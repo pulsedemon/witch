@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import {
   copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   rename,
@@ -21,14 +22,19 @@ import { tryOpenLocked } from '../../persistence/lock.js';
 import { unlessGone } from '../../persistence/json.js';
 import { trackRestartChild } from '../../restart-children.js';
 import { quote } from '../../shell.js';
-import { escapeRegExp } from '../../regexp.js';
 import { configEnv, gitEnv, parseStatus, statusArgs } from './repository.js';
 import type { Repository, Run } from './repository.js';
-import { branchInOperation, worktreeNames } from './branch-operations.js';
+import {
+  branchInOperation,
+  worktreeAliases,
+  worktreeNames,
+} from './branch-operations.js';
+import { fetchBranch } from './branch-fetch.js';
 import { checkoutFiles } from './checkout-recovery.js';
 import type { BaseTracking } from './head-retention.js';
 import { holdIndex } from './lock-guard.js';
 import { runCommand } from './command.js';
+import { fetchPinnedBase } from './pinned-fetch.js';
 import { transactRefs } from './ref-transaction.js';
 
 /** a password prompt would draw over the TUI, and nothing could answer it. */
@@ -37,11 +43,16 @@ export const gitIn = (
   signal?: AbortSignal,
   locale?: string,
   env = process.env,
+  options?: Pick<
+    Parameters<Run>[2],
+    'stdoutEncoding' | 'killSignal' | 'killGraceMs'
+  >,
 ) =>
   Object.assign(
     async (...args: string[]) =>
       (
         await runCommand('git', args, {
+          ...options,
           cwd,
           timeout: 60_000,
           env: {
@@ -96,27 +107,20 @@ export const fetchRemote = async (git: Git, ...args: string[]) => {
 
     const { code, stderr, killed } = error as Error & Record<string, unknown>;
 
-    const diagnostics =
-      typeof stderr === 'string'
-        ? stderr
-            .split(/\r?\n/)
-            .filter((line) => /^(?:remote: )?(?:error|fatal):/.test(line))
-        : [];
+    if (code !== 1 || killed || typeof stderr !== 'string') throw error;
 
-    if (
-      code === 1 &&
-      !killed &&
-      diagnostics.length &&
-      diagnostics.every(
-        (line) =>
-          /^error: cannot lock ref 'refs\/remotes\/[^\r\n]+': is at [0-9a-f]+ but expected [0-9a-f]+$/.test(
-            line,
-          ) ||
-          /^error: fetching ref refs\/remotes\/[^\r\n]+ failed: incorrect old value provided$/.test(
-            line,
-          ),
-      )
-    )
+    const diagnostics = stderr
+      .split(/\r?\n/)
+      .filter((line) => /^(?:remote: )?(?:error|fatal):/.test(line));
+
+    const conflicts = [
+      /^error: cannot lock ref 'refs\/remotes\/[^\r\n]+': is at [0-9a-f]+ but expected [0-9a-f]+$/,
+      /^error: fetching ref refs\/remotes\/[^\r\n]+ failed: incorrect old value provided$/,
+    ];
+
+    const matches = (line: string) => conflicts.some((re) => re.test(line));
+
+    if (diagnostics.length && diagnostics.every(matches))
       throw new FetchRefConflict(error.message, { cause: error });
 
     throw error;
@@ -209,30 +213,12 @@ export async function fastForward(
   let target: string;
 
   if (fetched) target = fetched.target;
-  else if (typeof from === 'object') {
-    const verify = async () => {
-      if ((await git('remote', 'get-url', '--', from.name)) !== from.url)
-        throw new Error('the head remote changed during cleanup');
-    };
-
-    // a custom refspec can map another branch to origin/main. use this fetch's result.
-    const args = ['--porcelain', '--no-tags', '--no-prune', '--refmap=', '--'];
-    const ref = `refs/heads/${base}`;
-    await verify();
-    const request = remoteGit(git, 'fetch', ...args, from.url, ref);
-
-    // the command error can include credentials from the URL
-    const row = await request.catch(() => {
-      throw git.signal?.reason ?? new Error(`could not fetch ${ref}`);
-    });
-
-    await verify();
-    target = /^\* 0+ ([a-f0-9]+) FETCH_HEAD$/.exec(row)?.[1] ?? '';
-    checkObjectId(target);
-  } else {
-    const ref = from ? `refs/remotes/${from}/${base}` : `${base}@{upstream}`;
-    await fetchRemote(git, ...(from ? ['--', from] : []));
-    target = await commitAt(git, `${ref}^{commit}`);
+  else if (typeof from === 'object')
+    target = await fetchPinnedBase(git, from, base);
+  else if (from) target = await fetchBranch(git, from, base);
+  else {
+    await fetchRemote(git);
+    target = await commitAt(git, `${base}@{upstream}^{commit}`);
   }
 
   const head = before.commit;
@@ -374,15 +360,16 @@ export async function sharedRepositorySetting(git: Git) {
     : `sharedRepository = ${quoted(last.slice(newline + 1))}\n`;
 }
 
-function silentHooks(entries: string[]) {
+/** the keys of `config --null --list --show-scope` entries, which alternate scope and `key\nvalue`. */
+const listedKeys = (entries: string[]) =>
+  entries.filter((_, i) => i % 2).map((entry) => entry.split('\n', 1)[0]!);
+
+export function silentHooks(keys: string[]) {
   const hooks = new Set<string>();
 
-  for (let i = 1; i < entries.length; i += 2) {
-    const key = entries[i]!.split('\n', 1)[0]!;
-
+  for (const key of keys)
     if (key.startsWith('hook.') && key.endsWith('.event'))
       hooks.add(key.replace(/\.event$/, '.enabled'));
-  }
 
   // Git splits --config-env at the last equals sign, so a hook name can itself contain one.
   return [...hooks].map((key) => `--config-env=${key}=GIT_TERMINAL_PROMPT`);
@@ -562,7 +549,7 @@ async function checkoutSettings(
     'core.fsmonitor=false',
   ];
 
-  const disabled = silentHooks(entries);
+  const disabled = silentHooks(listedKeys(entries));
 
   const options = [
     '-c',
@@ -708,14 +695,21 @@ esac
 
 export class CheckoutBusy extends Error {}
 
-function refBusy(code: unknown, stderr: unknown) {
-  return (
-    code === 128 &&
-    typeof stderr === 'string' &&
-    /^fatal: prepare: (?:cannot lock references$|cannot lock ref .*\.lock': File exists\.$)/m.test(
+/** Git's prepare failure for a ref lock another writer holds. the quoted lock path can hold a newline. */
+export function refBusy(code: unknown, stderr: unknown) {
+  if (code !== 128 || typeof stderr !== 'string') return false;
+
+  // a preparing hook can report its own files-backend error before reftable fails
+  if (/(?:^|\n)fatal: prepare: cannot lock references\n?$/.test(stderr))
+    return true;
+
+  // the path itself can contain a quoted lock error, so read the errno after the last delimiter
+  const failure =
+    /^fatal: prepare: (?:cannot lock ref [^]*|Unable to create '[^]*\/packed-refs)\.lock': ([^\n]*)/m.exec(
       stderr,
-    )
-  );
+    );
+
+  return failure?.[1] === 'File exists.';
 }
 
 /** a switch writes files before taking HEAD.lock. hold index.lock too, including through rollback. */
@@ -841,7 +835,7 @@ async function advanceCheckout(
         signal.throwIfAborted();
         checked = true;
 
-        return moving;
+        return true;
       } catch (error) {
         await rollback();
 
@@ -864,6 +858,7 @@ async function advanceCheckout(
       },
     );
 
+    let deadline: NodeJS.Timeout | undefined;
     const preparing = new AbortController();
     const cancel = () => preparing.abort(git.signal?.reason);
     git.signal?.addEventListener('abort', cancel, { once: true });
@@ -875,41 +870,83 @@ async function advanceCheckout(
 
       if (hadIndex) await copyFile(index, original);
 
+      const recoveryUpdate = ['option no-deref', `update ORIG_HEAD ${head}`];
+
+      const args = [
+        ...disabled,
+        '-c',
+        `core.hooksPath=${moving ? directory : '/dev/null'}`,
+      ];
+
+      const guard = `verify HEAD ${head}`;
+
+      const separate =
+        !moving && (await git('rev-parse', '--show-ref-format')) !== 'reftable';
+
+      let work = approve;
+
+      if (separate) {
+        const path = await gitPath(git, 'ORIG_HEAD');
+        const snapshot = () => unlessGone(lstat(path, { bigint: true }));
+        const previous = await snapshot();
+
+        // Git replaces the loose ref by rename. a newer recovery point wins without invalidating the checkout.
+        const unchanged = async () => {
+          const current = await snapshot();
+
+          return (
+            current?.ino === previous?.ino &&
+            current?.ctimeNs === previous?.ctimeNs
+          );
+        };
+
+        const limit = (phase: string) => {
+          const expire = () =>
+            preparing.abort(new Error(`Timed out ${phase} the Git HEAD guard`));
+
+          return setTimeout(expire, 60_000);
+        };
+
+        deadline = limit('preparing');
+        // forward cancellation without the caller's deadline. HEAD must stay locked until Git exits.
+        const child = gitIn(git.cwd, stop.signal);
+        const cancelUpdate = () => stop.abort();
+
+        work = async () => {
+          git.signal?.addEventListener('abort', cancelUpdate, { once: true });
+
+          try {
+            if (await approve())
+              await transactRefs(child, recoveryUpdate, unchanged, { args });
+
+            // committing this guard writes a zero destination to the HEAD reflog on the files backend.
+            return false;
+          } finally {
+            git.signal?.removeEventListener('abort', cancelUpdate);
+            deadline = limit('releasing');
+          }
+        };
+      }
+
       const committed = await transactRefs(
         gitIn(git.cwd, preparing.signal),
-        [
-          'option no-deref',
-          `update ORIG_HEAD ${head}`,
-          `update HEAD ${next} ${head}`,
-        ],
+        separate
+          ? [guard]
+          : [...recoveryUpdate, moving ? `update HEAD ${next} ${head}` : guard],
         () => {
+          preparing.signal.throwIfAborted();
+          stop.signal.throwIfAborted();
           prepared();
+          clearTimeout(deadline);
 
-          return (approval = approve());
+          return (approval = work());
         },
-        {
-          message: `merge ${target}: Fast-forward`,
-          args: [
-            ...disabled,
-            '-c',
-            `core.hooksPath=${moving ? directory : '/dev/null'}`,
-          ],
-        },
+        separate
+          ? { args, timeout: 0 }
+          : { message: `merge ${target}: Fast-forward`, args },
       );
 
-      if (committed) published();
-      else if (checked && !moving) {
-        // committing a verify of HEAD writes a reflog entry on the files backend.
-        await transaction(
-          ...disabled,
-          '-c',
-          'core.hooksPath=/dev/null',
-          'update-ref',
-          '--no-deref',
-          'ORIG_HEAD',
-          head,
-        );
-      }
+      if (committed && moving) published();
 
       return checked;
     } catch (error) {
@@ -939,13 +976,14 @@ async function advanceCheckout(
       git.signal?.throwIfAborted();
       const failure = error as { code?: unknown; stderr?: unknown } | null;
 
-      if (!approval && refBusy(failure?.code, failure?.stderr))
+      if ((!approval || !moving) && refBusy(failure?.code, failure?.stderr))
         throw new CheckoutBusy('The checkout reference is locked.', {
           cause: error,
         });
 
       throw error;
     } finally {
+      clearTimeout(deadline);
       prepared();
       await unlink(lock);
 
@@ -981,7 +1019,7 @@ export async function guardBuild(
   const { env, entries } = await effectiveConfig(git);
 
   const args = [
-    ...silentHooks(entries),
+    ...silentHooks(listedKeys(entries)),
     '-c',
     'core.hooksPath=/dev/null',
     'update-ref',
@@ -1175,9 +1213,13 @@ export const isAncestor = (git: GitRead, ancestor: string, commit: string) =>
   );
 
 /** the ref a symbolic branch points at, even one that doesn't exist yet, or nothing for an ordinary branch. */
-export const symbolicTarget = (git: Git, branch: string) =>
+export const symbolicTarget = (
+  git: Git,
+  branch: string,
+  ...options: string[]
+) =>
   unlessExit1<string | undefined>(
-    git('symbolic-ref', '--quiet', `refs/heads/${branch}`),
+    git(...options, 'symbolic-ref', '--quiet', `refs/heads/${branch}`),
     undefined,
   );
 
@@ -1416,33 +1458,14 @@ export async function branchHeld(git: Git, branch: string): Promise<boolean> {
   // once the ref is gone for-each-ref has no row, but a worktree's unborn HEAD still names it
   if (!holder && (await worktreeNames(git, ref))) return true;
 
-  return branchInOperation(common, branch);
-}
+  if (await worktreeAliases(git, common, ref)) return true;
 
-export async function branchPresent(
-  git: Git,
-  branch: string,
-): Promise<boolean> {
-  return !!(
-    (await refHead(git, branch)) || (await symbolicTarget(git, branch))
-  );
+  return branchInOperation(common, branch);
 }
 
 export function checkObjectId(commit: string) {
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit))
     throw new Error('the branch tip was not a Git object ID');
-}
-
-export async function hasBranchConfig(
-  git: Git,
-  branch: string,
-): Promise<boolean> {
-  const section = `^branch\\.${escapeRegExp(branch)}\\.[^.]+$`;
-
-  return unlessExit1(
-    git('config', '--get-regexp', section).then(() => true),
-    false,
-  );
 }
 
 export function reconcilePull(progress: CheckoutProgress, head: string): void {

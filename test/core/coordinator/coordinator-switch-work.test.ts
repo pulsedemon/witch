@@ -92,7 +92,12 @@ test('a switch after Escape stays idle, preserving late native exits and naming 
   );
 
   await c.send('Resume');
-  assert.match(b.inputs.at(0)?.context ?? '', /Start/);
+  assert.equal(b.inputs[0]?.prompt, 'Resume');
+
+  assert.match(
+    b.inputs[0]?.context ?? '',
+    /Pending task context from a:\na: finish the migration/,
+  );
 });
 
 test('an active choice waits for the ordinary familiar, then interrupts without waiting for the brew', async (t) => {
@@ -123,6 +128,7 @@ test('an active choice waits for the ordinary familiar, then interrupts without 
 
   session.interrupt = async (stop) => {
     await interrupt(stop);
+    await session.close(stop);
     onEvent({ type: 'closed' });
   };
 
@@ -201,12 +207,39 @@ async function register(
   round: string,
   filename = 'plan.md',
   prepared = true,
+  revision = false,
 ) {
   const directory = await reviewDirectory(project);
   const plan = join(directory.path, filename);
   const brief = join(directory.path, 'brief.md');
   await writeFile(plan, 'the draft');
-  const notes = round + '\nprivate notes for reviewers';
+
+  const comparisons = revision
+    ? {
+        previous: join(directory.path, 'previous.md'),
+        findings: join(directory.path, 'blockers.json'),
+      }
+    : {};
+
+  const previousSha256 = createHash('sha256')
+    .update('earlier draft')
+    .digest('hex');
+
+  const blockerFile =
+    '{"findings":[{"summary":"Missing check","correction":"Add the check"}]}';
+
+  const findingsSha256 = createHash('sha256').update(blockerFile).digest('hex');
+
+  const notes =
+    (revision
+      ? `${round} previous-sha256=${previousSha256} findings-sha256=${findingsSha256}`
+      : round) + '\nprivate notes for reviewers';
+
+  if (comparisons.previous && comparisons.findings) {
+    await writeFile(comparisons.previous, 'earlier draft');
+    await writeFile(comparisons.findings, blockerFile);
+  }
+
   await writeFile(brief, notes);
   const run = randomUUID();
 
@@ -217,7 +250,7 @@ async function register(
       name: 'reviewer',
       runtime: 'claude',
       planReview: true,
-      reviewInputs: { plan, brief },
+      reviewInputs: { plan, brief, ...comparisons },
     },
     emit,
     undefined,
@@ -235,17 +268,71 @@ async function register(
         reviewDigests: {
           planSha256: createHash('sha256').update('the draft').digest('hex'),
           briefSha256: createHash('sha256').update(notes).digest('hex'),
+          ...(revision && { previousSha256, findingsSha256 }),
         },
       },
     });
 
   if (prepared) prepare();
 
-  return { run, plan, brief, prepare, subagent: familiar.subagent };
+  return {
+    run,
+    plan,
+    brief,
+    prepare,
+    ...comparisons,
+    subagent: familiar.subagent,
+  };
 }
 
 const header =
   'Review round 3, return, unfrozen, 1 earlier round with verified blockers, author codex:model-a, no selector or sit-outs, no prior coverage';
+
+for (const changed of [undefined, 'previous', 'findings'] as const)
+  test(`a switch ${changed ? `rejects a changed ${changed} file` : 'keeps the verified revision paths from a digest-only brief'}`, async (t) => {
+    const { coordinator: c, a, b, root, project } = await unitFixture();
+    t.onTestFinished(() => c.close());
+    await c.send('review');
+
+    const round = await register(
+      root,
+      project,
+      a.sessions[0]!.options.onEvent,
+      'Review round 3 plan=f72ccd80-4d9f-450d-90d7-e440e494062f attempt=1',
+      'plan.md',
+      true,
+      true,
+    );
+
+    if (changed) await writeFile(round[changed]!, 'different bytes');
+
+    await c.selectModel(choice);
+    await c.send('continue');
+    const context = b.inputs[0]!.context!;
+
+    if (changed) {
+      assert.match(context, /could not verify its round record/);
+
+      return;
+    }
+
+    const line = context
+      .split('\n')
+      .find((entry) => entry.startsWith('{"planSha256"'));
+
+    assert.ok(line);
+
+    assert.deepEqual(JSON.parse(line).inputs, [
+      {
+        plan: round.plan,
+        brief: round.brief,
+        previous: round.previous,
+        findings: round.findings,
+        previousSha256: round.subagent.reviewDigests?.previousSha256,
+        findingsSha256: round.subagent.reviewDigests?.findingsSha256,
+      },
+    ]);
+  });
 
 test('admission unblocks a choice during a turn and the destination reruns only the latest interrupted round', async (t) => {
   const { coordinator: c, a, b, root, project } = await unitFixture();
@@ -340,8 +427,12 @@ test('a round survives memory recovery and rides the next prompt when the source
   };
 
   await c.selectModel(choice);
-  assert.equal(c.snapshot.phase, 'recovery');
-  await c.recoverMemory('accept');
+
+  assert.ok(
+    c.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
 
   await onChange(
     c.subscribe,
@@ -359,7 +450,7 @@ for (const [status, when] of [
   ['failed', 'interrupt'],
   ['failed', 'close'],
 ] as const)
-  test(`a reviewer that ${status === 'completed' ? 'completes' : 'fails'} ${when === 'interrupt' ? 'while its mailbox is open needs no rerun' : 'after the switch closes its mailbox keeps its round'}`, async (t) => {
+  test(`a reviewer that ${status === 'completed' ? 'completes' : 'fails'} ${when === 'interrupt' ? 'before the native disconnect needs no rerun' : 'during the native disconnect keeps its round'}`, async (t) => {
     const { coordinator: c, a, b, root, project } = await unitFixture();
     t.onTestFinished(() => c.close());
     const gate = (a.gate = new TurnGate());
@@ -773,41 +864,32 @@ const reviewer = {
 
 const reviewerCases: [string, (work: SwitchWork) => void, boolean][] = [
   [
-    'fails after admission reopens drops',
+    'fails during disconnect keeps',
     (work) => {
-      work.closeAdmission();
-      work.openAdmission();
+      work.beginDisconnect();
       work.observe({ ...reviewer, status: 'failed' });
     },
-    false,
+    true,
   ],
   [
-    'fails during a drain the switch rolls back drops',
+    'completes then fails during disconnect keeps',
     (work) => {
-      work.closeAdmission();
-      work.observe({ ...reviewer, status: 'failed' });
-      work.openAdmission();
-    },
-    false,
-  ],
-  [
-    'completes then fails once admission closed keeps',
-    (work) => {
-      work.closeAdmission();
+      work.beginDisconnect();
       work.observe({ ...reviewer, status: 'completed' });
       work.observe({ ...reviewer, status: 'failed' });
     },
     true,
   ],
   [
-    'the switch interrupt stops before admission closes keeps',
+    'the switch interrupt stops before disconnect keeps',
     (work) => work.observe({ ...reviewer, status: 'stopped' }),
     true,
   ],
   [
-    'completes then fails before admission closes keeps',
+    'completes then fails and is captured again before disconnect keeps',
     (work) => {
       work.observe({ ...reviewer, status: 'completed' });
+      work.observe({ ...reviewer, status: 'failed' });
       work.observe({ ...reviewer, status: 'failed' });
     },
     true,
@@ -825,6 +907,97 @@ for (const [name, events, stops] of reviewerCases)
     work.observe(reviewer);
     events(work);
     assert.equal(work.stops, stops);
+  });
+
+for (const closed of [false, true])
+  test(`a reviewer that fails during the drain ${closed ? 'after source closure leaves an' : 'with the source still live leaves no'} interrupted round`, async (t) => {
+    const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+    const { coordinator: c, coordination, a, b } = await f.start();
+    await c.send('review the plan');
+
+    const {
+      session,
+      options: { cwd, onEvent },
+    } = a.sessions[0]!;
+
+    const drain = coordination.quiesce.bind(coordination);
+
+    vi.spyOn(coordination, 'quiesce').mockImplementationOnce(
+      async (switching) => {
+        const finish = await drain(switching);
+        const { subagent } = await register(f.root, cwd, onEvent, header);
+        const command = { ...timer, familiars: [subagent.id] };
+        onEvent({ type: 'command', command });
+
+        if (closed) await session.close();
+
+        onEvent({
+          type: 'subagent',
+          subagent: { ...subagent, status: 'failed' },
+        });
+
+        onEvent({ type: 'command', command: { ...command, status: 'failed' } });
+
+        return finish;
+      },
+    );
+
+    await c.selectModel(choice);
+    assert.equal(c.snapshot.conversation?.agent, 'b');
+    await c.send('continue');
+    const context = b.inputs.map((input) => input.context).join('\n');
+
+    if (closed) assert.match(context, /Reroute the recorded round/);
+    else
+      assert.doesNotMatch(
+        context,
+        /interrupted a plan review|Reroute the recorded round/,
+      );
+  });
+
+for (const closed of [false, true])
+  test(`a reviewer stopped and then failed during the drain ${closed ? 'after source closure' : 'with the source still live'} keeps its round`, async (t) => {
+    const f = await unitCoordinationFixture(orderedCleanup(t.onTestFinished));
+    const { coordinator: c, coordination, a, b } = await f.start();
+    await c.send('review the plan');
+
+    const {
+      session,
+      options: { cwd, onEvent },
+    } = a.sessions[0]!;
+
+    const drain = coordination.quiesce.bind(coordination);
+
+    vi.spyOn(coordination, 'quiesce').mockImplementationOnce(
+      async (switching) => {
+        const finish = await drain(switching);
+        const { subagent } = await register(f.root, cwd, onEvent, header);
+        const command = { ...timer, familiars: [subagent.id] };
+        onEvent({ type: 'command', command });
+
+        if (closed) await session.close();
+
+        onEvent({
+          type: 'subagent',
+          subagent: { ...subagent, status: 'stopped' },
+        });
+
+        onEvent({
+          type: 'subagent',
+          subagent: { ...subagent, status: 'failed' },
+        });
+
+        onEvent({ type: 'command', command: { ...command, status: 'failed' } });
+
+        return finish;
+      },
+    );
+
+    await c.selectModel(choice);
+    assert.equal(c.snapshot.conversation?.agent, 'b');
+    await c.send('continue');
+    const context = b.inputs.map((input) => input.context).join('\n');
+    assert.match(context, /Reroute the recorded round/);
   });
 
 for (const late of ['listed', 'completed'] as const)

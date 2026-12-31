@@ -18,6 +18,7 @@ import { openLocked } from '../../../src/persistence/lock.js';
 import { ConversationStore } from '../../../src/persistence/store.js';
 import { identifyProcess } from '../../../src/persistence/process.js';
 import {
+  beforeReply,
   driveTransfer,
   git,
   legacyLock,
@@ -472,7 +473,7 @@ test('closing rejects a mutation waiting for the ledger and drains one already c
   const reads = Promise.withResolvers<void>();
 
   try {
-    await within(waiting.promise, 5000, 'request waiting on lock');
+    await beforeReply(attempt, waiting.promise, 'request waiting on lock');
     // project reads that crawl, as under other suites' spawn load, can't hold a closing session's refusal past the deadline
     const scope = Memory.prototype.scopePaths;
 
@@ -489,7 +490,7 @@ test('closing rejects a mutation waiting for the ledger and drains one already c
     await lock.close();
     assert.equal((await attempt).kind, 'error');
     reads.resolve();
-    await within(closing, 5000, 'close');
+    await within(closing, 'close');
     assert.deepEqual(await registry.claims(), []);
   } finally {
     reads.resolve();
@@ -526,11 +527,11 @@ test('closing rejects a mutation waiting for the ledger and drains one already c
   let draining: ReturnType<typeof b.coordinator.close> | undefined;
 
   try {
-    await within(entered.promise, 5000, 'commit boundary');
+    await beforeReply(committing, entered.promise, 'commit boundary');
     draining = b.coordinator.close();
     finish.resolve();
     assert.equal((await committing).kind, 'claimed');
-    await within(draining, 5000, 'commit drain');
+    await within(draining, 'commit drain');
     assert.deepEqual(await registry.claims(), []);
     assert.deepEqual(await registry.presences(), []);
   } finally {

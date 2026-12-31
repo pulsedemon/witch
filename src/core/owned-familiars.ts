@@ -4,6 +4,7 @@ import type {
   FamiliarAction,
   FamiliarOutcome,
 } from '../agents/familiar-report.js';
+import { familiarRunVariable } from '../agents/familiar-runtime.js';
 import type { FamiliarRun } from '../agents/familiar-requests.js';
 import {
   beforeDeadline,
@@ -20,12 +21,12 @@ import type {
   UserResponse,
 } from '../agents/types.js';
 import { errorMessage } from '../errors.js';
-import type { ControlBinding } from '../persistence/control.js';
+import type { ControlBinding, ControlOutcome } from '../persistence/control.js';
 import { checkDeadline } from '../persistence/coordination.js';
 import {
+  processesWithEnvironment,
   processTable,
   runsBefore,
-  settleBefore,
 } from '../persistence/process.js';
 import type { ProcessRow } from '../persistence/process.js';
 import type { ConversationRecord, ProcessIdentity } from './state.js';
@@ -34,7 +35,7 @@ type Origin = Pick<ControlBinding, 'conversation' | 'activation'>;
 
 export type OwnedFamiliarEvent = Extract<
   AgentEvent,
-  { type: 'request' | 'request-resolved' | 'subagent' }
+  { type: 'request' | 'request-resolved' | 'requests-changed' | 'subagent' }
 >;
 
 interface Owned {
@@ -47,9 +48,8 @@ interface Owned {
   /** the runner and every other process in its group have exited. */
   gone: Promise<void>;
   exited?: true;
-  /** ends the watch's wait between looks once a stop is asked. */
-  hurry: AbortController;
-  /** the group's processes Witch identified as the run's while one that vouched for them ran. */
+  stopping: AbortController;
+  /** group members identified by report, marker or a shared group with a known process. */
   known: Set<string>;
   /** a runtime switch holds the run: `pending` while its source session is still connected, `taken` once Witch left it. */
   released?: 'pending' | 'taken';
@@ -57,12 +57,19 @@ interface Owned {
   ended?: true;
   /** the conversation closed, cleared or changed. */
   closed?: true;
-  stopAsked?: true;
+  sent?: { signal: NodeJS.Signals; killAt: number };
+  deadline?: number;
+  runnerGone?: true;
+  stopError?: unknown;
   delivered?: true;
   /** the transcript row of the run's end, which marks its report as one Witch delivers. */
   endRow?: string;
   /** the native tool call of the command that did nothing but launch the run, whose output is the wrapper's alone. */
   tool?: string;
+  /** eligibility before the receipt, or the wake's sequence after it. */
+  carrierWake?: boolean | number;
+  awaitingFailedExit?: true;
+  receiptAccepted?: boolean;
 }
 
 interface Inspection {
@@ -74,6 +81,15 @@ const stoppingMs = 50;
 /** between reads of the whole process table while a group the runner left is stopped. */
 const membersMs = 250;
 const running = ({ run }: Owned) => run.subagent.status === 'running';
+
+function signaled(owned: Owned, signal: NodeJS.Signals) {
+  delete owned.stopError;
+
+  owned.sent = {
+    signal,
+    killAt: owned.sent?.killAt ?? graceDeadline(owned.deadline ?? Infinity),
+  };
+}
 
 /** a stop Witch could not confirm, which leaves a process that can still write. */
 class FamiliarStopTimeout extends NativeStopTimeout {
@@ -130,8 +146,14 @@ export class OwnedFamiliars implements FamiliarOwner {
   /** each registering run's inspection, so its repeated polls start only one. */
   private readonly inspections = new Map<string, Inspection>();
   private readonly owned = new Map<string, Owned>();
+  private readonly registrations = new Map<
+    string,
+    NodeJS.Timeout | undefined
+  >();
   /** the runtime switch attempts holding the released runs, since a replaced attempt ends after its replacement began. */
   private holds = 0;
+  unblockedCarriers = 0;
+  publishingAdmission = false;
 
   constructor(
     /** undefined while no connected session can launch a familiar. */
@@ -160,11 +182,109 @@ export class OwnedFamiliars implements FamiliarOwner {
       signal: AbortSignal,
     ) => Promise<void>,
     private readonly failed: (error: unknown) => void,
+    private readonly canInterrupt?: () => boolean,
+    private readonly registrationSettled?: () => void,
   ) {}
+
+  get admitting(): boolean {
+    return this.registrations.size > 0;
+  }
+
+  /** a detached wrapper retries pending replies with the same deadline. keep admission open between polls. */
+  registration(run: string, deadline: number) {
+    clearTimeout(this.registrations.get(run));
+    this.registrations.set(run, undefined);
+
+    return (outcome: ControlOutcome | undefined) => {
+      if (outcome?.kind === 'familiar-pending') {
+        const timer = setTimeout(
+          () => this.registered(run, false),
+          deadline - Date.now(),
+        );
+
+        this.registrations.set(run, timer.unref());
+
+        return;
+      }
+
+      this.registered(
+        run,
+        outcome?.kind === 'familiar-registered' && !!outcome.owned,
+      );
+    };
+  }
+
+  get registering(): boolean {
+    return [...this.owned.values()].some(
+      (item) =>
+        typeof item.carrierWake === 'boolean' && !item.closed && running(item),
+    );
+  }
+
+  get awaitingCarrierExit(): boolean {
+    return [...this.owned.values()].some(
+      (item) =>
+        item.awaitingFailedExit &&
+        item.receiptAccepted !== false &&
+        !item.closed &&
+        item.released !== 'taken',
+    );
+  }
+
+  get switchWaiting(): boolean {
+    return this.registering || this.awaitingCarrierExit;
+  }
+
+  carrierWakeSince(sequence: number): boolean {
+    return [...this.owned.values()].some(
+      (item) =>
+        typeof item.carrierWake === 'number' &&
+        item.carrierWake > sequence &&
+        !item.closed,
+    );
+  }
+
+  /** a worker can start and finish before the host sees the wrapper's acknowledgement. */
+  cancelCarrierWakes(): void {
+    for (const item of this.owned.values()) {
+      if (item.carrierWake === true) item.carrierWake = false;
+      else if (typeof item.carrierWake === 'number') delete item.carrierWake;
+    }
+  }
+
+  armCarrierWakes(): void {
+    if (!this.registering || !this.canInterrupt?.()) return;
+
+    for (const item of this.owned.values())
+      if (item.carrierWake === false) item.carrierWake = true;
+  }
+
+  private registered(run: string, accepted: boolean): void {
+    this.registrations.delete(run);
+    const item = this.owned.get(run);
+
+    if (item) {
+      item.receiptAccepted = accepted;
+
+      if (
+        accepted &&
+        item.carrierWake === true &&
+        !item.closed &&
+        running(item)
+      )
+        item.carrierWake = ++this.unblockedCarriers;
+      else if (typeof item.carrierWake === 'boolean') delete item.carrierWake;
+    }
+
+    this.registrationSettled?.();
+  }
 
   get running(): boolean {
     return [...this.owned.values()].some(
-      (owned) => !owned.closed && running(owned),
+      (owned) =>
+        !owned.closed &&
+        (owned.tool === undefined || owned.receiptAccepted !== false) &&
+        running(owned),
     );
   }
 
@@ -252,12 +372,30 @@ export class OwnedFamiliars implements FamiliarOwner {
       record,
       delivery: new AbortController(),
       gone: gone.promise,
-      hurry: new AbortController(),
+      stopping: new AbortController(),
       known: new Set(),
       ...(tool !== undefined && { tool }),
     };
 
     run.owner = {
+      carrierRegistered: (confirmedTool) => {
+        if (confirmedTool !== undefined) owned.tool = confirmedTool;
+
+        if (owned.tool === undefined || owned.closed || !running(owned)) return;
+
+        const eligible = !!this.canInterrupt?.();
+
+        if (owned.receiptAccepted === undefined) owned.carrierWake = eligible;
+        else if (
+          owned.receiptAccepted &&
+          eligible &&
+          confirmedTool !== undefined
+        ) {
+          owned.carrierWake = ++this.unblockedCarriers;
+          this.registrationSettled?.();
+        }
+      },
+      awaitingFailedExit: () => this.awaitingFailedExit(owned),
       get released() {
         return !!owned.released;
       },
@@ -269,9 +407,9 @@ export class OwnedFamiliars implements FamiliarOwner {
 
     const forget = this.track(
       runner.pid,
-      () => {
-        owned.stopAsked = true;
-        owned.hurry.abort();
+      (signal) => {
+        signaled(owned, signal);
+        owned.stopping.abort();
       },
       gone.promise,
     );
@@ -285,7 +423,17 @@ export class OwnedFamiliars implements FamiliarOwner {
       });
   }
 
+  private awaitingFailedExit(owned: Owned): void {
+    if (owned.ended || owned.released === 'taken') return;
+
+    delete owned.carrierWake;
+    owned.awaitingFailedExit = true;
+  }
+
   private commandEnded(owned: Owned): void {
+    delete owned.carrierWake;
+    delete owned.awaitingFailedExit;
+
     // leaving the source session ends every command it ran
     if (owned.released === 'taken') return;
 
@@ -315,18 +463,21 @@ export class OwnedFamiliars implements FamiliarOwner {
 
   /** waits out the runner and the processes it left in its group, then settles a run that never sent its last report. */
   private async watch(owned: Owned): Promise<void> {
-    const { runner } = owned;
-    const { name } = owned.run.subagent;
+    const {
+      runner,
+      known,
+      stopping: { signal: stopped },
+    } = owned;
+
+    const { name, run } = owned.run.subagent;
 
     const pause = () =>
-      owned.stopAsked
+      stopped.aborted
         ? delay(stoppingMs, undefined, { ref: false })
         : delay(watchMs, undefined, {
             ref: false,
-            signal: owned.hurry.signal,
+            signal: stopped,
           }).catch(() => {});
-
-    const { known } = owned;
 
     const look = () =>
       processTable({ timeout: watchMs * 5 }).then(
@@ -347,25 +498,47 @@ export class OwnedFamiliars implements FamiliarOwner {
       await pause();
     }
 
+    owned.runnerGone = true;
+    delete owned.stopError;
     const terminated = new Set<string>();
     const refused = new Set<string>();
     const kill = performance.now() + terminateGraceMs;
     const late = stopDeadline();
     let reported = false;
 
-    // the natives a Codex or opencode runner started share its group, and a runner killed alone leaves them writing
+    // the natives a runner started share its group, and a runner killed alone leaves them writing
     for (;;) {
       // a failed read says nothing about the group
       const left = await look();
 
       if (left?.members.length === 0) break;
 
-      // a stop already gave the wrapper its grace to end them
+      // after a requested stop, members the runner left get SIGKILL without a grace of their own
       const signal =
-        owned.stopAsked || performance.now() >= kill ? 'SIGKILL' : 'SIGTERM';
+        stopped.aborted || performance.now() >= kill ? 'SIGKILL' : 'SIGTERM';
 
-      // members nothing vouches for started after the last look that found one that could. they may be the run's and keep
-      // the job, and may be another group's and get no signal
+      // the runner may have died between spawning its child and reporting it. require a fresh group read
+      // alongside the marked identity before signaling anyone.
+      if (left && !left.verified) {
+        const deadline = performance.now() + watchMs;
+
+        const marked = await processesWithEnvironment(
+          left.members.map(({ pid }) => pid),
+          `${familiarRunVariable}=${run!}`,
+          watchMs,
+        ).catch(() => undefined);
+
+        for (const member of left.members)
+          if (
+            marked?.has(member.pid) &&
+            (await runsBefore(member, deadline).catch(() => false))
+          ) {
+            known.add(identityKey(member));
+
+            break;
+          }
+      }
+
       for (const member of left?.verified ? left.members : []) {
         const key = identityKey(member);
         known.add(key);
@@ -396,7 +569,7 @@ export class OwnedFamiliars implements FamiliarOwner {
         }
       }
 
-      if (!reported && !owned.stopAsked && performance.now() >= late) {
+      if (!reported && !stopped.aborted && performance.now() >= late) {
         reported = true;
         this.failed(new FamiliarStopTimeout(name, runner.pid));
       }
@@ -405,8 +578,8 @@ export class OwnedFamiliars implements FamiliarOwner {
     }
 
     owned.run.settle(
-      owned.stopAsked ? 'stopped' : 'failed',
-      owned.stopAsked
+      stopped.aborted ? 'stopped' : 'failed',
+      stopped.aborted
         ? undefined
         : "The familiar's runner exited without reporting.",
     );
@@ -415,43 +588,70 @@ export class OwnedFamiliars implements FamiliarOwner {
     this.forget(owned);
   }
 
-  /** resolves once the runner and what it left in its group are gone, and rejects when `deadline` passes first; the watch keeps the job tracked. */
-  private async stop(owned: Owned, deadline = stopDeadline()): Promise<void> {
-    const first = !owned.stopAsked;
-    owned.stopAsked = true;
-    owned.hurry.abort();
-    const { name } = owned.run.subagent;
-    const { pid } = owned.runner;
+  /** one sequence per runner, independent of how long each caller can wait for confirmation. */
+  private async signalRunner(owned: Owned): Promise<void> {
+    const { runner } = owned;
 
-    try {
-      if (first) {
-        const alive = await runsBefore(owned.runner, deadline);
+    while (!owned.runnerGone && owned.sent?.signal !== 'SIGKILL') {
+      const sent = owned.sent;
 
-        if (alive === undefined) throw new NativeStopTimeout();
+      if (!sent || performance.now() >= sent.killAt) {
+        try {
+          const alive = await runsBefore(runner, performance.now() + watchMs);
 
-        // the wrapper stops its native child on SIGTERM
-        if (alive)
-          try {
-            process.kill(pid, 'SIGTERM');
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+          if (alive === false || owned.runnerGone) {
+            delete owned.stopError;
+
+            return;
           }
+
+          // a job stop can signal the group during the lookup
+          if (alive && owned.sent === sent) {
+            delete owned.stopError;
+
+            if (sent) {
+              signalGroup(runner.pid, 'SIGKILL');
+
+              return;
+            }
+
+            try {
+              process.kill(runner.pid, 'SIGTERM');
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+
+              throw error;
+            }
+
+            signaled(owned, 'SIGTERM');
+          }
+        } catch (error) {
+          if (!owned.runnerGone && owned.sent === sent) owned.stopError = error;
+        }
       }
 
-      // a runner that outlasts the grace is killed with its group, which is the run's while its leader lives
-      if (
-        !(await settleBefore(
-          owned.gone.then(() => true),
-          graceDeadline(deadline),
-        )) &&
-        (await runsBefore(owned.runner, deadline))
-      )
-        signalGroup(pid, 'SIGKILL');
+      await delay(stoppingMs, undefined, { ref: false });
+    }
+  }
 
+  private async stop(owned: Owned, deadline = stopDeadline()): Promise<void> {
+    owned.stopping.abort();
+    const first = owned.deadline === undefined;
+    owned.deadline = Math.min(owned.deadline ?? Infinity, deadline);
+
+    if (owned.sent)
+      owned.sent.killAt = Math.min(owned.sent.killAt, graceDeadline(deadline));
+
+    if (first) void this.signalRunner(owned).catch(this.failed);
+
+    try {
       await beforeDeadline(owned.gone, deadline);
     } catch (error) {
-      // a failed lookup or signal confirms the exit no more than a passed deadline does
-      throw new FamiliarStopTimeout(name, pid, error);
+      throw new FamiliarStopTimeout(
+        owned.run.subagent.name,
+        owned.runner.pid,
+        owned.stopError ?? error,
+      );
     }
   }
 
@@ -459,26 +659,50 @@ export class OwnedFamiliars implements FamiliarOwner {
     if (
       event.type !== 'subagent' &&
       event.type !== 'request' &&
-      event.type !== 'request-resolved'
+      event.type !== 'request-resolved' &&
+      event.type !== 'requests-changed'
     )
       return;
 
     const owned =
       event.type === 'subagent'
         ? this.owned.get(event.subagent.run ?? '')
-        : this.asker(event.type === 'request' ? event.request.id : event.id);
+        : this.asker(
+            event.type === 'request'
+              ? event.request.id
+              : event.type === 'requests-changed'
+                ? (event.updated[0]?.id ?? '')
+                : event.id,
+          );
 
     // a run publishes its start before it is owned, in the conversation that is registering it
     const record = owned ? owned.record : this.record();
 
     if (!record) return;
 
+    if (
+      owned?.tool !== undefined &&
+      !owned.run.planReview &&
+      event.type === 'subagent' &&
+      event.subagent.status === 'failed'
+    )
+      this.awaitingFailedExit(owned);
+
     const taken =
       event.type === 'subagent' &&
       event.subagent.status !== 'running' &&
       owned?.released === 'taken';
 
-    const row = this.publish(event, record);
+    // the constructor publishes before the run owns its row and fills its command slot
+    const publishingAdmission = this.publishingAdmission;
+    this.publishingAdmission = !owned && event.type === 'subagent';
+    let row: string | undefined;
+
+    try {
+      row = this.publish(event, record);
+    } finally {
+      this.publishingAdmission = publishingAdmission;
+    }
 
     if (
       owned &&
@@ -566,6 +790,7 @@ export class OwnedFamiliars implements FamiliarOwner {
       if (!owned.released && (owned.ended || running(owned))) continue;
 
       owned.released = 'taken';
+      owned.run.requests.detach();
       this.deliverReport(owned);
       this.forget(owned);
     }
@@ -590,6 +815,10 @@ export class OwnedFamiliars implements FamiliarOwner {
   /** stops every owned runner and drops the reports not yet delivered, for a conversation that is closing, clearing or changing. */
   async close(deadline: number): Promise<void> {
     this.inspections.clear();
+
+    for (const timer of this.registrations.values()) clearTimeout(timer);
+
+    this.registrations.clear();
     const all = [...this.owned.values()];
 
     for (const owned of all) {

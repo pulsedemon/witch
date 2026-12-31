@@ -1,3 +1,4 @@
+import type { ClaudeUsage } from '../../../src/agents/claude/usage.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -912,11 +913,16 @@ for (const failure of ['startup', 'registration'] as const) {
       const mainPid = f.children[0]!.pid;
       const sessionId = f.session.info.id;
       vi.advanceTimersByTime(60_000);
+      const reader = Reflect.get(f.session, 'usageReader') as ClaudeUsage;
+      const reading = reader['reading'];
+      assert.ok(reading);
 
       await (
         await f.helperAt()
       ).child.finished;
 
+      // helper cleanup can outlast child exit. the retry is armed when the read finishes.
+      await reading.promise;
       await f.main.barrier();
       assert.deepEqual(f.session.usage, before);
       assert.equal(f.session.closed, false);

@@ -1,5 +1,9 @@
+import {
+  onlyMemoryArchive,
+  archivedWorktrees,
+} from '../../fixtures/coordinator-memory.js';
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { test, vi } from 'vitest';
@@ -8,7 +12,8 @@ import { Workspace } from '../../../src/memory/workspace.js';
 import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { settleMemory } from '../../../src/core/memory-settlement.js';
 import { lifecycle, result, state } from '../../fixtures/claude-background.js';
-import { fixture } from '../../fixtures/coordinator.js';
+import { fixture, quiescent } from '../../fixtures/coordinator.js';
+import { written } from '../../fixtures/within.js';
 import { failed, idleClaude } from '../../fixtures/idle-claude.js';
 import { harness } from '../../fixtures/review-harness.js';
 
@@ -33,7 +38,7 @@ function overlapped(f: Fixture): Promise<void> {
 
 /** whether a native run was active at each read of the worktree's status, which every settlement starts with. */
 function statusReads(f: Fixture): boolean[] {
-  const status = f.workspace.status.bind(f.workspace);
+  const status = Workspace.prototype.status.bind(f.workspace);
   const active: boolean[] = [];
 
   vi.spyOn(f.workspace, 'status').mockImplementation(() => {
@@ -98,7 +103,7 @@ test("a completed turn's notes stay unread and off main while a run Claude Code 
   assert.equal(reads.includes(true), false);
 });
 
-test("a failed turn's notes reach recovery only once the active run ends, with what that run wrote, and are recovered as manual", async (context) => {
+test('a failed turn and its overlapping run are archived after the writer exits', async (context) => {
   const f = await idleClaude(context);
   const waiting = overlapped(f);
   const reads = statusReads(f);
@@ -110,23 +115,27 @@ test("a failed turn's notes reach recovery only once the active run ends, with w
   await f.reached(() => waiting);
   await note(f, 'run.md', 'written by the run\n');
   assert.equal(await f.dirty(), true);
-  assert.notEqual(f.coordinator.snapshot.phase, 'recovery');
+  assert.deepEqual(await archivedWorktrees(f.workspace), []);
   await f.emit(result('Done.'), state('idle'));
   await f.reached(() => sent.catch(() => {}));
-  const { recovery } = f.coordinator.snapshot;
-  assert.equal(recovery?.kind, 'pending');
-  assert.match(recovery.diff, /written by the turn/);
-  assert.match(recovery.diff, /written by the run/);
-  assert.equal(reads.includes(true), false);
-  await f.coordinator.recoverMemory('accept');
+  const retained = await onlyMemoryArchive(f.workspace);
+  const project = relative(f.workspace.root, f.notes);
 
   assert.equal(
-    await f.recovered(),
-    'chore(memory): recover manual changes\n\nconversation: manual\nturn: manual',
+    await readFile(join(retained, project, 'turn.md'), 'utf8'),
+    'written by the turn\n',
   );
+
+  assert.equal(
+    await readFile(join(retained, project, 'run.md'), 'utf8'),
+    'written by the run\n',
+  );
+
+  assert.equal(reads.includes(true), false);
+  assert.equal(await onMain(f, 'turn.md'), false);
 });
 
-test("a run's save that finds a newer run active publishes its commit once that run ends", async (context) => {
+test('an intervening native writer prevents a pending save from being attributed', async (context) => {
   const f = await idleClaude(context);
   const before = await f.published();
   await f.run();
@@ -136,10 +145,20 @@ test("a run's save that finds a newer run active publishes its commit once that 
   await f.emit(result('Saved.'), state('idle'));
   await f.reached(() => waiting);
   assert.equal(await f.published(), before);
-  assert.equal(await f.dirty(), false);
+  assert.equal(await f.dirty(), true);
   await f.emit(result('Done.'), state('idle'));
   await f.eventually('settled', () => f.coordinator.snapshot.phase === 'idle');
-  assert.equal(await onMain(f, 'brew.md'), true);
+  const retained = await onlyMemoryArchive(f.workspace);
+
+  assert.equal(
+    await readFile(
+      join(retained, relative(f.workspace.root, f.notes), 'brew.md'),
+      'utf8',
+    ),
+    'saved before another run\n',
+  );
+
+  assert.equal(await onMain(f, 'brew.md'), false);
   assert.equal(reads.includes(true), false);
 });
 
@@ -382,9 +401,8 @@ test('a stop Witch asks itself while a settlement waits leaves it waiting until 
   assert.equal(reads.includes(true), false);
 });
 
-test("closing while a settlement waits returns and keeps the failed turn's notes attributed to its agent", async (context) => {
+test('closing while a settlement waits archives the failed turn for reopening', async (context) => {
   const f = await idleClaude(context);
-  const id = f.coordinator.snapshot.conversation!.id;
   const waiting = overlapped(f);
 
   const sent = turn(f, failed, () =>
@@ -395,15 +413,18 @@ test("closing while a settlement waits returns and keeps the failed turn's notes
   await f.reached(() => f.close());
   await sent.catch(() => {});
   const reopened = await f.reopen();
-  assert.equal(reopened.snapshot.recovery?.kind, 'pending');
-  await reopened.recoverMemory('accept');
+  assert.equal(reopened.snapshot.phase, 'idle');
+  const retained = await onlyMemoryArchive(f.workspace);
 
-  assert.match(
-    await f.recovered(),
-    new RegExp(
-      `^chore\\(memory\\): recover claude changes\\n\\nconversation: ${id}\\n`,
+  assert.equal(
+    await readFile(
+      join(retained, relative(f.workspace.root, f.notes), 'turn.md'),
+      'utf8',
     ),
+    'written by the turn\n',
   );
+
+  assert.equal(await onMain(f, 'turn.md'), false);
 });
 
 /** a conversation holding a commit that settlement has yet to publish, with the session whose close the test controls. */
@@ -450,29 +471,32 @@ test('beside an active run settlement leaves an ordinary commit for a later sett
   const ordinary = await accepted();
   t.onTestFinished(() => ordinary.coordinator.close());
   const workspace = ordinary.workspace();
-
-  assert.deepEqual(await settleMemory(workspace, true), {
-    recovery: undefined,
-    failure: undefined,
-  });
-
+  assert.equal(await settleMemory(workspace, true), false);
   assert.equal(await ordinary.memory.resolve(main), ordinary.before);
   await settleMemory(workspace);
   assert.equal(await accepts(ordinary.memory, 'accepted.md'), true);
   const refused = await refusedThenEdited();
   t.onTestFinished(() => refused.coordinator.close());
-  const settled = await settleMemory(refused.workspace, true);
-  assert.equal(settled.recovery?.kind, 'pending');
+  await settleMemory(refused.workspace, true);
+  assert.equal(await refused.workspace.isDirty(), true);
   assert.equal(await accepts(refused.memory, 'refused.md'), true);
   assert.equal(await accepts(refused.memory, 'later.md'), false);
 });
 
-test('close publishes a captured refusal and leaves the notes written after it unsaved', async () => {
+test('close publishes a captured refusal and archives the later draft', async () => {
   const { coordinator, memory, workspace } = await refusedThenEdited();
   await coordinator.close();
   assert.equal(await accepts(memory, 'refused.md'), true);
   assert.equal(await accepts(memory, 'later.md'), false);
-  assert.equal(await workspace.isDirty(), true);
+  assert.equal(await workspace.isDirty(), false);
+
+  assert.equal(
+    await readFile(
+      join(await onlyMemoryArchive(workspace), 'later.md'),
+      'utf8',
+    ),
+    'later\n',
+  );
 });
 
 test('close without a reserved source publishes accepted memory only after the native session has closed', async (t) => {
@@ -509,7 +533,7 @@ test('close without a reserved source publishes accepted memory only after the n
     await closing;
   }
 
-  assert.deepEqual(closed, [true]);
+  assert.ok(closed.length > 0 && closed.every(Boolean));
   assert.notEqual(await memory.resolve(main), before);
 });
 
@@ -556,7 +580,7 @@ test('close still ends the native session when publishing its disconnect fails, 
   });
 
   await assert.rejects(coordinator.close(), /a subscriber failed/);
-  assert.deepEqual(closed, [true]);
+  assert.ok(closed.length > 0 && closed.every(Boolean));
   assert.equal(await accepts(memory, 'accepted.md'), true);
 });
 
@@ -599,7 +623,7 @@ test('close publishes accepted memory once its second disconnect closes a sessio
   );
 
   await assert.rejects(coordinator.close(), /quiesce failed/);
-  assert.deepEqual(closed, [true]);
+  assert.ok(closed.length > 0 && closed.every(Boolean));
   assert.equal(await accepts(memory, 'accepted.md'), true);
 });
 
@@ -623,7 +647,7 @@ test('close reports both failures when the native cleanup and the publication af
   assert.equal(publish.mock.calls.length, 1);
 });
 
-test('changing conversations reports accepted memory the old one leaves in conflict, and reopening it offers that conflict', async (t) => {
+test('changing conversations shows the source archive once after installing the selected transcript', async (t) => {
   const f = await accepted();
   t.onTestFinished(() => f.coordinator.close());
   const id = f.coordinator.snapshot.conversation!.id;
@@ -632,15 +656,26 @@ test('changing conversations reports accepted memory the old one leaves in confl
   await other.commit('outside edit');
   await other.publish();
   await f.coordinator.newConversation();
+  assert.equal(f.coordinator.snapshot.error, undefined);
 
-  assert.match(
-    f.coordinator.snapshot.error!,
-    /conflicts with accepted memory in accepted\.md\. Reopen it/,
+  const notices = () =>
+    f.coordinator.snapshot.items.filter(({ text }) =>
+      text?.startsWith('Memory archive ' + id),
+    );
+
+  assert.equal(notices().length, 1);
+
+  assert.equal(
+    await readFile(
+      join(await onlyMemoryArchive(f.workspace(id)), 'accepted.md'),
+      'utf8',
+    ),
+    'accepted\n',
   );
 
-  assert.equal((await f.workspace(id).status()).ahead, 1);
+  assert.equal((await f.workspace(id).status()).ahead, 0);
   await f.coordinator.selectConversation(id);
-  assert.equal(f.coordinator.snapshot.recovery?.kind, 'conflict');
+  assert.equal(notices().length, 0);
 });
 
 test('changing conversations publishes the accepted memory the old one leaves, only after its native session has closed', async (t) => {
@@ -658,7 +693,7 @@ test('changing conversations publishes the accepted memory the old one leaves, o
   });
 
   await coordinator.newConversation();
-  assert.deepEqual(closed, [true]);
+  assert.ok(closed.length > 0 && closed.every(Boolean));
   assert.notEqual(await memory.resolve(main), before);
   assert.equal(await accepts(memory, 'accepted.md'), true);
 });
@@ -681,9 +716,18 @@ test('close publishes accepted memory after an earlier disconnect timed out on c
 });
 
 test('close publishes nothing once a connect failed with a native process nothing watched exit', async () => {
-  const { coordinator, a, memory, before } = await accepted();
+  const { coordinator, a, memory, workspace: active } = await fixture();
+  const before = await memory.resolve(main);
+  const workspace = active();
   await coordinator['link'].disconnect();
-  a.beforeConnect = () => Promise.reject(new NativeStopTimeout());
+
+  a.beforeConnect = async () => {
+    await writeFile(join(workspace.root, 'accepted.md'), 'accepted\n');
+    await workspace.commit('unpublished notes');
+
+    throw new NativeStopTimeout();
+  };
+
   await coordinator.send('Reconnect').catch(() => {});
   assert.ok(coordinator['link'].shutdownError);
   await coordinator.close().catch(() => {});
@@ -748,9 +792,7 @@ async function handoffUnderRun(t: Parameters<typeof harness>[0]) {
 test('a model choice on another runtime can be cancelled once its stopped source waits for a self-started run, which keeps the wait until then', async (t) => {
   const { h, switching } = await handoffUnderRun(t);
   assert.notEqual(h.coordinator.snapshot.phase, 'idle');
-  assert.equal(h.coordinator.switchAwaitingRecovery, true);
   await h.coordinator.interrupt();
-  assert.equal(h.coordinator.switchAwaitingRecovery, false);
   await switching;
   assert.equal(h.coordinator.snapshot.phase, 'idle');
   assert.equal(h.coordinator.snapshot.conversation?.agent, 'claude');
@@ -775,7 +817,7 @@ test('close publishes nothing once an earlier disconnect left the native shutdow
   assert.equal(await memory.resolve(main), before);
 });
 
-test("recovery beside a run keeps that run's request and takes decisions once it ends", async (context) => {
+test("a released settlement keeps the writer's approval reachable until archival can run", async (context) => {
   const f = await idleClaude(context);
   const waiting = overlapped(f);
   const sent = turn(f, failed, () => note(f, 'turn.md', 'saved by the turn\n'));
@@ -799,11 +841,47 @@ test("recovery beside a run keeps that run's request and takes decisions once it
 
   await f.reached(() => f.coordinator.interrupt());
   await f.reached(() => sent.catch(() => {}));
-  assert.equal(f.coordinator.snapshot.phase, 'recovery');
   assert.equal(f.coordinator.snapshot.requests.length, 1);
-  assert.match(f.coordinator.snapshot.recovery!.diff, /saved by the turn/);
-  await assert.rejects(f.coordinator.recoverMemory('accept'), /native run/);
+  assert.deepEqual(await archivedWorktrees(f.workspace), []);
+
+  await f.coordinator.respond(f.coordinator.snapshot.requests[0]!.id, {
+    decision: 'accept',
+  });
+
+  const wire = join(f.cwd, 'wire.jsonl');
+
+  await written(
+    wire,
+    async () =>
+      (await readFile(wire, 'utf8'))
+        .split('\n')
+        .some(
+          (line) =>
+            line.includes('"control_response"') && line.includes('"ask"'),
+        ),
+    context.signal,
+  );
+
   await f.emit(result('Done.'), state('idle'));
-  await f.reached(() => f.coordinator.recoverMemory('accept'));
-  assert.equal(await onMain(f, 'turn.md'), true);
+
+  await f.eventually(
+    'archive after the writer exits',
+    async () =>
+      (await archivedWorktrees(f.workspace)).length === 1 &&
+      (await quiescent(f.coordinator)),
+  );
+
+  assert.equal(
+    await readFile(
+      join(
+        await onlyMemoryArchive(f.workspace),
+        relative(f.workspace.root, f.notes),
+        'turn.md',
+      ),
+      'utf8',
+    ),
+    'saved by the turn\n',
+  );
+
+  assert.equal(await onMain(f, 'turn.md'), false);
 });

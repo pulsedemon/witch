@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -12,7 +13,7 @@ import { writeControl } from '../../src/cli/cli-control.js';
 import { TurnGate } from '../fixtures/agent.js';
 import {
   serveControlRequests,
-  unitCoordinationFixture,
+  coordinationFixture,
   git,
   pauseDiscovery,
 } from '../fixtures/coordination.js';
@@ -20,7 +21,7 @@ import { orderedCleanup } from '../fixtures/cleanup.js';
 import { turns } from '../fixtures/coordinator.js';
 import { selectionTurn } from '../fixtures/task-selection.js';
 import { fake, forgedLink, show, sidebarTerminal } from '../fixtures/ui.js';
-import { until, within } from '../fixtures/within.js';
+import { onChange, until, within } from '../fixtures/within.js';
 
 beforeEach(() => serveControlRequests());
 
@@ -292,7 +293,7 @@ test('the narrow peers page stays live and read-only during work and describes r
 test('a real peer updates its summary and keeps its reservation across an origin change until closing', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const ticks = pauseDiscovery(vi.spyOn);
-  const { root, start, registry } = await unitCoordinationFixture(cleanup);
+  const { root, start, registry } = await coordinationFixture(cleanup);
 
   /** runs every session's discovery tick on each poll instead of waiting for its 2 s interval. */
   const discovered = (what: string, predicate: () => boolean) =>
@@ -367,7 +368,7 @@ test('a real peer updates its summary and keeps its reservation across an origin
 
 test('task release refuses running or background work in chat without changing phase or stopping queued prompts, and then releases only this conversation', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
-  const { start, registry } = await unitCoordinationFixture(cleanup);
+  const { start, registry } = await coordinationFixture(cleanup);
 
   const a = await start(),
     b = await start('B');
@@ -388,7 +389,7 @@ test('task release refuses running or background work in chat without changing p
   const sending = a.coordinator.send('Held work');
 
   try {
-    await within(gate.entered, 5000, 'held turn');
+    await within(gate.entered, 'held turn');
     await a.coordinator.send('queued followup');
 
     await until('queued followup', () =>
@@ -459,7 +460,7 @@ test('task release refuses running or background work in chat without changing p
 
 test('a refused /task take stays in chat and leaves queued prompts runnable', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
-  const { start } = await unitCoordinationFixture(cleanup);
+  const { start } = await coordinationFixture(cleanup);
   const a = await start();
 
   const ui = show(
@@ -474,21 +475,22 @@ test('a refused /task take stays in chat and leaves queued prompts runnable', as
   const sending = a.coordinator.send('Held work');
 
   try {
-    await within(gate.entered, 5000, 'held turn');
+    await within(gate.entered, 'held turn');
     await a.coordinator.send('queued followup');
 
-    await until('queued followup', () =>
-      ui.text().includes('❯ queued followup'),
+    await onChange(
+      ui.onFrame,
+      () => ui.text().includes('❯ queued followup'),
+      'queued followup',
     );
 
+    await setImmediate();
     enter(ui, '/task take task:other');
 
-    await until('idle refusal', () =>
-      ui
-        .text()
-        .includes(
-          'Wait for idle and resolve memory recovery before taking a task.',
-        ),
+    await onChange(
+      ui.onFrame,
+      () => ui.text().includes('Wait for idle before taking a task.'),
+      'idle refusal',
     );
 
     assert.ok(!ui.text().includes('Current task'), ui.text());
@@ -576,7 +578,7 @@ test('queue and suggestion rows preserve task links and detailed activity status
 
 test('task selection advances live and suggested ownership stays visible at narrow width', async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
-  const f = await unitCoordinationFixture(cleanup);
+  const f = await coordinationFixture(cleanup);
   await f.checkout('D');
 
   const a = await f.start(),
@@ -630,7 +632,7 @@ test('task selection advances live and suggested ownership stays visible at narr
 test("/task take shows the idle owner's claim in this conversation's task view", async (t) => {
   const cleanup = orderedCleanup(t.onTestFinished);
   const ticks = pauseDiscovery(vi.spyOn);
-  const { start, registry } = await unitCoordinationFixture(cleanup);
+  const { start, registry } = await coordinationFixture(cleanup);
 
   const a = await start(),
     b = await start('B');

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { link, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
@@ -96,7 +97,7 @@ test.for([
   ['deleted', /ENOENT: .*plan\.md/],
   ['invalid UTF-8', /Review target must use UTF-8: plan\.md/],
 ] as const)(
-  'a manual verification with a failed reviewer reports a %s target',
+  'a manual verification with a failed reviewer reports when the target is %s',
   async ([damage, reason], t) => {
     const h = await harness(t);
     const plan = join(h.cwd, 'plan.md');
@@ -321,6 +322,11 @@ test('a requested verification pass settles with the final correction digests in
   assert.equal(h.rounds.length, 2);
   assert.equal((await h.lines())[6], 'fixed suggestion');
 
+  assert.doesNotMatch(
+    h.correctionPrompts().at(-1)!,
+    /Plan review refused by the hold/,
+  );
+
   assert.match(
     reported(h),
     /settled: round 2 found no blockers in a verification pass · final targets differ from the snapshot reviewers checked/,
@@ -379,6 +385,7 @@ test.for([
     reason: /verification found unresolved or new blockers/,
     finding:
       /1\. plan\.md: missing a required section[^]*Verification for blocker 1: the required section is still missing/,
+    loopEnd: true,
   },
   {
     name: 'a fix creates a regression on an unchanged line',
@@ -395,6 +402,7 @@ test.for([
     },
     reason: /verification found unresolved or new blockers/,
     finding: /plan\.md:12: line 12 reads the wrong section after the edit/,
+    loopEnd: true,
   },
   {
     name: 'a verifier omits a discovery blocker',
@@ -403,10 +411,11 @@ test.for([
     reason:
       /did not report verification: expected one verdict for each blocker from 1 to 1/,
     finding: /plan\.md: missing a required section/,
+    loopEnd: false,
   },
 ])(
   'a requested review stops when $name',
-  async ({ edited, verification, reason, finding }, t) => {
+  async ({ edited, verification, reason, finding, loopEnd }, t) => {
     const { h, gate } = await requesting(t, 'plan.md');
 
     h.state.outcome = (round, { runtime }) =>
@@ -436,11 +445,23 @@ test.for([
     assert.equal((await h.lines())[11], 'line 12');
     assert.match(reported(h), reason);
     assert.match(reported(h), finding);
+    const { prompt } = followUps(h)[0]!;
+    // the reviewers' text stays in the untrusted report
+    assert.doesNotMatch(prompt, /missing a required section|line 12 reads/);
 
-    assert.doesNotMatch(
-      followUps(h)[0]!.prompt,
-      /SHA-256|missing a required section|line 12 reads/,
-    );
+    // a stop on verification's blockers ends the loop with what verification read. a stop for another reason authorizes no push
+    if (loopEnd) {
+      assert.match(
+        prompt,
+        /\n\nThis \/review stopped on blockers, so Witch ends the review loop here\. /,
+      );
+
+      assert.deepEqual(reviewedDigests(prompt, 'checkout'), {
+        'plan.md': createHash('sha256')
+          .update(await readFile(join(h.cwd, 'plan.md')))
+          .digest('hex'),
+      });
+    } else assert.doesNotMatch(prompt, /SHA-256|ends the review loop/);
 
     assert.equal(h.notice('Review finished'), undefined);
   },
@@ -757,7 +778,7 @@ test('a close while a correction waits for a self-started run records that Witch
   );
 });
 
-test('a publication conflict after a correction stops the review and names the conflict', async (t) => {
+test('a publication conflict after a correction archives the local notes and continues the review', async (t) => {
   const h = await harness(t, undefined, coordinationFixture);
 
   h.state.outcome = (round, { runtime }) =>
@@ -765,7 +786,9 @@ test('a publication conflict after a correction stops the review and names the c
       ? {
           findings: [{ line: 5, blocking: true, summary: 'remember:mine' }],
         }
-      : {};
+      : round === 2
+        ? resolved('line 5 is fixed')
+        : {};
 
   h.corrections.push(() => h.setLines({ 5: 'fixed five' }));
   const gate = new TurnGate();
@@ -774,15 +797,16 @@ test('a publication conflict after a correction stops the review and names the c
   await within(gate.entered, 3000, 'the correction turn');
   await h.publishOutside('theirs');
   gate.open();
-  assert.equal(await reviewing, false);
-  assert.equal(h.rounds.length, 1);
-  assert.equal(h.coordinator.snapshot.recovery?.kind, 'conflict');
-  assert.equal(h.notice('Review finished'), undefined);
+  assert.equal(await reviewing, true, h.notices().join('\n'));
+  assert.equal(h.rounds.length, 2);
 
-  assert.equal(
-    h.notice('Review stopped'),
-    "Review stopped: round 1 did not complete: memory notes conflict with another conversation's",
+  assert.ok(
+    h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
   );
+
+  assert.equal(h.notice('Review stopped'), undefined);
 
   assert.equal(
     await h.f.memory.read(
@@ -792,13 +816,8 @@ test('a publication conflict after a correction stops the review and names the c
     'theirs',
   );
 
-  await h.coordinator.recoverMemory('keep');
   await h.coordinator.send('after');
-
-  assert.match(
-    h.claude.inputs.at(-1)!.context!,
-    /Witch ran \/review plan\.md: round 1 did not complete: memory notes conflict with another conversation's · 1 round · 1 blocker sent for correction · /,
-  );
+  assert.equal(h.claude.inputs.at(-1)!.prompt, 'after');
 });
 
 test("a final turn's memory publication failure fails the review and names the failure", async (t) => {
@@ -825,4 +844,94 @@ test("a final turn's memory publication failure fails the review and names the f
   );
 
   assert.equal(h.notice('Review finished'), undefined);
+});
+
+/** reviews plan.md and other.md with a correction that deletes other.md. */
+async function deletingCorrection(
+  h: Awaited<ReturnType<typeof harness>>,
+): Promise<string> {
+  await writeFile(join(h.cwd, 'other.md'), `${target.join('\n')}\n`);
+  const reports: string[] = [];
+  h.corrections.push(() => unlink(join(h.cwd, 'other.md')));
+
+  assert.equal(
+    await h.coordinator.review('plan.md other.md', {
+      retain: (report) => reports.push(report),
+      finalCorrection: () => {},
+    }),
+    false,
+  );
+
+  assert.equal(
+    h.notice('Review stopped: review targets went missing'),
+    'Review stopped: review targets went missing during the correction: ["other.md"]',
+  );
+
+  const retained = reports.join('\n');
+
+  assert.match(
+    retained,
+    /Review targets that went missing during the correction: \["other\.md"\]/,
+  );
+
+  assert.doesNotMatch(retained, /ENOENT/);
+
+  return retained;
+}
+
+test('a findings correction that deletes a target stops before verification with the numbered blockers', async (t) => {
+  const h = await harness(t);
+
+  h.state.outcome = (_round, { runtime }) =>
+    runtime === 'claude' ? { findings: [{ line: 5, blocking: true }] } : {};
+
+  assert.match(await deletingCorrection(h), /1\. plan\.md:5: issue on line 5/);
+  assert.equal(h.rounds.length, 1);
+});
+
+test('a mechanical correction that deletes a target stops the review', async (t) => {
+  const h = await harness(t, {
+    plan: `${['one', 'two \u2014 dash', ...target.slice(2)].join('\n')}\n`,
+  });
+
+  await deletingCorrection(h);
+  assert.match(h.correctionReports()[0]!, /plan\.md:2: em dash in prose/);
+});
+
+test('a final correction that deletes a target after clean verification keeps the numbered discovery blockers', async (t) => {
+  const { h, gate } = await requesting(t, 'plan.md "helper note.txt"', {
+    beforeRequest: (cwd) =>
+      writeFile(join(cwd, 'helper note.txt'), 'second target\n'),
+  });
+
+  h.state.outcome = (round, { runtime }) =>
+    round === 1
+      ? runtime === 'claude'
+        ? { findings: [{ line: 5, blocking: true }] }
+        : {}
+      : {
+          ...resolved('line 5 now uses the intended value'),
+          ...(runtime === 'claude' && {
+            findings: [{ line: 7, blocking: false }],
+          }),
+        };
+
+  h.corrections.push(
+    () => h.setLines({ 5: 'fixed blocker' }),
+    () => unlink(join(h.cwd, 'helper note.txt')),
+  );
+
+  gate.open();
+  await when(h.coordinator, () => followUps(h).length > 0);
+  await settled(h);
+  assert.equal(h.rounds.length, 2);
+  const outcome = reported(h);
+  assert.match(outcome, /review targets went missing during the correction/);
+
+  assert.match(
+    outcome,
+    /Review targets that went missing during the correction: \["helper note\.txt"\]/,
+  );
+
+  assert.match(outcome, /1\. plan\.md:5: issue on line 5/);
 });
