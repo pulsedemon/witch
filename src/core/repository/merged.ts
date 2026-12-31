@@ -107,6 +107,7 @@ export interface MergeCleanup {
   /** the merged branch's remote, read before its config goes. a base pushed by commit ID tracks nothing and pulls from it. */
   baseRemote?: string | BaseTracking;
   unset?: string;
+  configAfterUnset?: string;
   plans?: PlanRemoval;
   pull?: CheckoutProgress;
   deleted?: string[];
