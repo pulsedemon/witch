@@ -82,7 +82,7 @@ async function sameLog() {
 
 // this child keeps the ref locked even when the guarded worker's caller closes.
 async function withHead() {
-  if (!guard) return update(() => true);
+  if (!guard) return { failure: await update(() => true), confirmed: true };
   const child = spawn('git', [...guard.hooks, ...guard.spelling, 'update-ref', '--stdin'], {
     env: { ...process.env, LC_ALL: 'C' },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -96,15 +96,20 @@ async function withHead() {
   const lines = createInterface({ input: child.stdout });
   const alive = () => child.exitCode === null && child.signalCode === null && !child.stdin.destroyed;
   child.stdin.on('error', () => {});
+  let prepared = false;
+  let released = false;
+  let failure;
   try {
     child.stdin.write('start\noption no-deref\nverify refs/heads/' + branch + ' ' + commit + '\nprepare\n');
     for await (const line of lines) {
       if (line === 'prepare: ok') {
-        if (!stopped && alive()) await update(alive);
-        return;
-      }
+        prepared = true;
+        if (!stopped && alive()) failure = await update(alive);
+        if (alive()) child.stdin.end('abort\n');
+      } else if (prepared && line === 'abort: ok') released = true;
     }
     const result = await exited;
+    if (prepared) return { failure, confirmed: released && result.code === 0 };
     throw Object.assign(new Error('Could not hold the branch ref'), {
       held: [result.code ?? 'none', diagnostic],
     });
@@ -186,9 +191,7 @@ async function update(held) {
       try {
         if (!archive(guard.archive)) return;
       } catch (error) {
-        process.stderr.write('Could not record the merged branch identity: ' + (error.code || error.message));
-        process.exitCode = 1;
-        return;
+        return 'Could not record the merged branch identity: ' + (error.code || error.message);
       }
     }
     if (guard) {
@@ -202,20 +205,34 @@ async function update(held) {
         !(await sameLog()) || stopped || !held() || fs.realpathSync(logical) !== target ||
         !fs.readFileSync(target).equals(original)) return;
     fs.chmodSync(lock, fs.statSync(target).mode & 0o777);
-    fs.renameSync(lock, target);
+    try {
+      fs.renameSync(lock, target);
+    } catch (error) {
+      if (error.code === 'EACCES' || error.code === 'EPERM')
+        return 'Could not update Git config';
+      throw error;
+    }
     published = true;
     process.stdout.write('published');
   } finally {
     if (!published) fs.unlinkSync(lock);
   }
 }
-withHead().catch(error => {
+withHead().then(({ failure, confirmed }) => {
+  if (!failure) return;
+  if (confirmed) process.stdout.write('unpublished');
+  process.stderr.write(failure);
+  process.exitCode = 1;
+}).catch(error => {
+  if (Number(error.held?.[0]) > 0) process.stdout.write('unpublished');
   process.stderr.write(error.code === 'EEXIST' ? 'Git config is locked' :
     error.held ? 'Branch ref not held:' + error.held[0] + ':' + error.held[1] :
     'Could not update Git config');
   process.exitCode = 1;
 });
 `;
+
+export class UnpublishedTrackingWrite extends Error {}
 
 interface TrackingWrite {
   branch: string;
@@ -340,19 +357,28 @@ export async function publishTracking({
     ) {
       const held = /^Branch ref not held:([^:]*):([^]*)$/.exec(error.stderr);
 
+      const Failure =
+        'code' in error &&
+        error.code === 1 &&
+        'stdout' in error &&
+        error.stdout === 'unpublished'
+          ? UnpublishedTrackingWrite
+          : Error;
+
       if (held) {
         const [, code, diagnostic] = held;
 
         // a lock held elsewhere or a ref that moved resolves by trying again. anything else is a failed Git operation.
         if (
           refBusy(Number(code), diagnostic) ||
-          /^fatal: prepare: cannot lock ref [^]*': (?:is at [0-9a-f]+ but expected [0-9a-f]+|reference is missing but expected [0-9a-f]+|unable to resolve reference)/m.test(
-            diagnostic!,
-          )
+          (Number(code) === 128 &&
+            /^fatal: prepare: cannot lock ref [^]*': (?:is at [0-9a-f]+ but expected [0-9a-f]+|reference is missing but expected [0-9a-f]+|unable to resolve reference)/m.test(
+              diagnostic!,
+            ))
         )
           return { stdout: 'busy' };
 
-        throw new Error(
+        throw new Failure(
           `Could not update Git config: ${diagnostic!.trim().slice(0, 500)}`,
           {
             cause: error,
@@ -360,7 +386,7 @@ export async function publishTracking({
         );
       }
 
-      throw new Error(error.stderr, { cause: error });
+      throw new Failure(error.stderr, { cause: error });
     }
 
     throw error;
