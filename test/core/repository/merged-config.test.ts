@@ -212,3 +212,133 @@ test('cleanup keeps a replacement written while preparing the removal', async ()
 
   assert.equal(await exists(plan), true);
 });
+
+for (const replacement of [false, true])
+  test(`verified removal ${replacement ? 'keeps plans for replacement config' : 'continues after an unrelated write'}`, async () => {
+    const { root, checkout, plan, cleanup } = await fixture();
+    const included = join(root, 'included');
+    await write(included, '[branch "feat/x"]\n description = original\n');
+    await git(checkout, 'config', 'include.path', included);
+
+    const update = replacement
+      ? [
+          'config',
+          '--file',
+          included,
+          'branch.feat/x.description',
+          'replacement',
+        ]
+      : ['config', 'branch.other.remote', 'retained'];
+
+    const outcome = await withGit(
+      root,
+      ['--remove-section'],
+      `if (!args.includes('--file')) {
+  const result = run(args);
+  if (result.status !== 0) process.exit(result.status ?? 1);
+  process.exit(run(${JSON.stringify(update)}).status ?? 1);
+}`,
+      () => cleanup(),
+    );
+
+    if (replacement) {
+      assert.deepEqual(outcome, {
+        text: 'merged. Removed its local config section, but its config changed, so its remaining config and plans stayed.',
+        cleaned: false,
+      });
+
+      assert.equal(
+        await git(checkout, 'config', 'branch.feat/x.description'),
+        'replacement',
+      );
+    } else {
+      assert.deepEqual(outcome, { plans: 'plan x.md', kept: '' });
+
+      assert.equal(
+        await git(checkout, 'config', 'branch.other.remote'),
+        'retained',
+      );
+    }
+
+    assert.equal(await exists(plan), replacement);
+  });
+
+test('preview recognizes a missing section with a Unicode line separator in its name', async () => {
+  const { root, checkout } = await fixture();
+  const branch = 'feat/x\u2028suffix';
+  const included = join(root, 'included');
+  await write(included, `[branch "${branch}"]\n description = retained\n`);
+  await git(checkout, 'config', 'include.path', included);
+
+  const outcome = await removeLeftovers(
+    gitIn(checkout),
+    { ...pullRequest('a'.repeat(40)), branch },
+    { deleted: [] },
+    'merged',
+  );
+
+  assert.ok('kept' in outcome);
+  assert.ok(outcome.kept.includes(`no such section: branch.${branch}`));
+
+  assert.equal(
+    await git(checkout, 'config', `branch.${branch}.description`),
+    'retained',
+  );
+});
+
+test('raw origin reads preserve UTF-8 config diagnostics', async () => {
+  const { root, cleanup } = await fixture();
+  const diagnostic = 'fatal: cannot read café';
+
+  await withGit(
+    root,
+    ['--show-origin'],
+    `process.stderr.write(${JSON.stringify(diagnostic)} + '\\n'); process.exit(128);`,
+    () =>
+      assert.rejects(
+        cleanup,
+        (error: unknown) =>
+          error instanceof Error && error.message.includes(diagnostic),
+      ),
+  );
+});
+
+test('preview reads only the merged branch from a large local config', async () => {
+  const { checkout, plan, cleanup } = await fixture();
+
+  await appendFile(
+    join(checkout, '.git/config'),
+    `[other]\n${' filler = ' + 'x'.repeat(100) + '\n'.repeat(1)}`.repeat(1) +
+      Array.from(
+        { length: 11000 },
+        (_, i) => `\tkey${i} = ${'y'.repeat(100)}\n`,
+      ).join(''),
+  );
+
+  assert.deepEqual(await cleanup(), { plans: 'plan x.md', kept: '' });
+  assert.equal(await exists(plan), false);
+});
+
+test('cleanup continues after Git writes the removal and then exits nonzero', async () => {
+  const { root, checkout, plan, cleanup } = await fixture();
+
+  const outcome = await withGit(
+    root,
+    ['--remove-section'],
+    `if (!args.includes('--file')) {
+  const result = run(args);
+  process.exit(result.status === 0 ? 1 : result.status ?? 1);
+}`,
+    () => cleanup(),
+  );
+
+  assert.deepEqual(outcome, { plans: 'plan x.md', kept: '' });
+  assert.equal(await exists(plan), false);
+
+  assert.equal(
+    await git(checkout, 'config', '--get-regexp', '^branch[.]feat/x[.]').catch(
+      () => '',
+    ),
+    '',
+  );
+});

@@ -26,7 +26,14 @@ export async function runCommand(
   options: Parameters<Run>[2],
   input?: CommandInput,
 ): ReturnType<Run> {
-  if (options.signal || input || options.locks || options.release)
+  if (
+    options.signal ||
+    input ||
+    options.locks ||
+    options.release ||
+    options.stdoutEncoding ||
+    options.killGraceMs !== undefined
+  )
     return cancellable(
       command,
       args,
@@ -72,7 +79,10 @@ async function cancellable(
 
   for (const name of ['stdout', 'stderr'] as const) {
     let size = 0;
-    const decoder = new StringDecoder(options.encoding ?? 'utf8');
+
+    const decoder = new StringDecoder(
+      name === 'stdout' ? (options.stdoutEncoding ?? 'utf8') : 'utf8',
+    );
 
     child[name]!.on('data', (chunk: Buffer) => {
       if (failure) return;
@@ -194,7 +204,10 @@ function cancellableProcess(
   signal.throwIfAborted();
   // the guard alone signals and watches its group, and its `result` line confirms the group has stopped
   const guarded = mode === 'buffered' && !!options.locks?.length;
-  const stopSignal = options.killSignal ?? 'SIGKILL';
+  let stopSignal = options.killSignal ?? 'SIGKILL';
+
+  if (guarded && options.killGraceMs !== undefined)
+    throw new Error("A command holding locks can't take a kill grace.");
 
   // the guard is a member of the group it signals, so it must survive the stop
   if (guarded && (stopSignal === 'SIGKILL' || stopSignal === 'SIGSTOP'))
@@ -284,8 +297,13 @@ function cancellableProcess(
     if (guarded && (child.stdio[3] as Duplex).writable)
       (child.stdio[3] as Duplex).write(`${stopSignal}\n`);
 
-    if (mode === 'input' && group !== undefined)
-      escalate ??= setTimeout(() => signalOwned('SIGKILL'), 250);
+    const grace = options.killGraceMs ?? (mode === 'input' ? 250 : undefined);
+
+    if (grace !== undefined && group !== undefined)
+      escalate ??= setTimeout(() => {
+        stopSignal = 'SIGKILL';
+        signalOwned(stopSignal);
+      }, grace);
 
     release();
   };
@@ -381,6 +399,9 @@ function cancellableProcess(
   };
 
   const stop = () => {
+    // a writer with a kill grace must join its group before releasing the branch hold
+    if (options.killGraceMs !== undefined) return;
+
     const deadline =
       stopOptions(signal)?.deadline ??
       (mode === 'streaming' ? stopDeadline() : undefined);
@@ -415,7 +436,10 @@ function cancellableProcess(
 
     if (stopped) {
       // a catchable stop lets members finish what they deferred, so it waits for them; a stop deadline still releases the caller
-      const deadline = stopSignal === 'SIGKILL' ? Date.now() + 3000 : Infinity;
+      const deadline =
+        stopSignal === 'SIGKILL' || options.killGraceMs !== undefined
+          ? Date.now() + (options.killGraceMs ?? 0) + 3000
+          : Infinity;
 
       // the watch can forget the group during any of these waits
       const members = async () => {

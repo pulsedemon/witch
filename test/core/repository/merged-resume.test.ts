@@ -1244,12 +1244,16 @@ if (args.includes('--show-origin') && existsSync(${JSON.stringify(removed)}) &&
     assert.equal(await exists(plan), true);
 
     if (replacement) {
-      assert.equal(progress.unconfirmed, true);
+      assert.equal(progress.unset, '');
+      assert.equal(progress.unconfirmed, undefined);
 
       assert.equal(
         await git(checkout, 'config', 'branch.feat/x.description'),
         'replacement',
       );
+
+      await cleanUpMerge(checkout, pullRequest(tip), idle, { progress });
+      assert.equal(await exists(plan), true);
     } else {
       assert.equal(progress.unset, '');
       assert.equal(progress.unconfirmed, undefined);

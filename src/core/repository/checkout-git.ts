@@ -43,7 +43,10 @@ export const gitIn = (
   signal?: AbortSignal,
   locale?: string,
   env = process.env,
-  options?: Pick<Parameters<Run>[2], 'encoding' | 'killSignal'>,
+  options?: Pick<
+    Parameters<Run>[2],
+    'stdoutEncoding' | 'killSignal' | 'killGraceMs'
+  >,
 ) =>
   Object.assign(
     async (...args: string[]) =>

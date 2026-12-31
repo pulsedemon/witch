@@ -248,7 +248,9 @@ export type Run = (
     env?: NodeJS.ProcessEnv;
     signal?: AbortSignal;
     maxBuffer?: number;
-    encoding?: BufferEncoding;
+    stdoutEncoding?: BufferEncoding;
+    /** let an unguarded command clean up before stopping its process group with SIGKILL. */
+    killGraceMs?: number;
     /** what stops the command on abort, timeout or overflow; SIGKILL unless given. */
     killSignal?: NodeJS.Signals;
     /**

@@ -445,12 +445,7 @@ export async function cleanUpMerge(
       return 'retry';
     }
 
-    if (
-      error === signal?.reason &&
-      (progress.switchHead ||
-        (progress.configAfterUnset !== undefined &&
-          progress.unset === undefined))
-    ) {
+    if (error === signal?.reason && progress.switchHead) {
       const reconcile = AbortSignal.timeout(1000);
 
       await reconcileCleanup(
