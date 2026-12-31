@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { open, readFile, rename, rm } from 'node:fs/promises';
 import type { ZodType } from 'zod';
 
+type FileTimes = { atime: Date | number; mtime: Date | number };
+
 /**
  * readers see the complete old or new value, and private files never inherit permissive defaults. `proceed` runs before each
  * further step and throws to abandon the write, leaving only cleanup of the temporary file.
@@ -10,11 +12,12 @@ export async function writeJson(
   file: string,
   value: unknown,
   proceed?: () => void,
+  times?: FileTimes,
 ): Promise<void> {
   await replaceFile(
     file,
     `${JSON.stringify(value, null, 2)}\n`,
-    undefined,
+    times,
     proceed,
   );
 }
@@ -23,7 +26,7 @@ export async function writeJson(
 export async function replaceFile(
   file: string,
   content: string | Buffer,
-  times?: { atime: Date; mtime: Date },
+  times?: FileTimes,
   proceed: () => void = () => {},
 ): Promise<void> {
   const temporary = `${file}.${randomUUID()}.tmp`;

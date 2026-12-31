@@ -390,8 +390,15 @@ test('clearing a publication report without another turn does not replay complet
   );
 
   try {
-    hook.current = async (command, run) => {
-      if (command[0] !== 'update-ref') return run();
+    hook.current = async (command, run, { input }) => {
+      if (
+        command[0] !== 'update-ref' ||
+        !(
+          command[1] === 'refs/heads/main' ||
+          input?.toString().includes('update refs/heads/main ')
+        )
+      )
+        return run();
 
       hook.current = passThrough;
 

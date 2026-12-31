@@ -10,7 +10,8 @@ import {
 import { join, resolve } from 'node:path';
 import { test } from 'vitest';
 import { Memory } from '../../src/memory/memory.js';
-import { recoveryKey, settleMemory } from '../../src/core/memory-settlement.js';
+import { settleMemory } from '../../src/core/memory-settlement.js';
+import { pendingMemoryArchives } from '../../src/memory/recovery-archive.js';
 import { main } from '../../src/memory/names.js';
 import type { Workspace } from '../../src/memory/workspace.js';
 import { passThrough } from '../fixtures/git.js';
@@ -19,11 +20,32 @@ import { scratch } from '../fixtures/scratch.js';
 import { seededMemory } from '../fixtures/seeded-memory.js';
 import { unreadable } from '../fixtures/unreadable.js';
 
+const archivedWorktree = (workspace: Workspace, id: string) =>
+  join(workspace.root, '..', 'memory-recovery', id, 'worktree');
+
+async function onlyArchivedWorktree(workspace: Workspace) {
+  const [id, ...rest] = await pendingMemoryArchives(workspace);
+  assert.ok(id);
+  assert.deepEqual(rest, []);
+
+  return archivedWorktree(workspace, id);
+}
+
+async function assertSettled(workspace: Workspace) {
+  assert.equal(
+    await workspace.revision(),
+    await workspace.memory.resolve(main),
+  );
+
+  assert.equal(await workspace.isDirty(), false);
+  assert.equal(await workspace.refusalBase(), undefined);
+}
+
 const lines = (changes: Record<number, string> = {}) =>
   [1, 2, 3, 4, 5].map((line) => changes[line] ?? `line ${line}`).join('\n') +
   '\n';
 
-async function conflictPreview(workspace: Workspace) {
+async function expectConflict(workspace: Workspace) {
   const result = await workspace.publish();
   assert.ok(result !== 'published');
 
@@ -151,7 +173,6 @@ test('a conflict that changes a line, adds a separator line or binary content st
     const accepted = await memory.resolve(main);
     const result = await mine.publish();
     assert.ok(result !== 'published');
-    assert.deepEqual(result.paths, ['global/n.md']);
     assert.equal(await mine.revision(), head);
     assert.equal(await memory.resolve(main), accepted);
     assert.equal(await mine.isDirty(), false);
@@ -174,9 +195,6 @@ test('publication reports the conflicting commit even when a later commit revert
   const index = await git(mine.root, 'write-tree');
   const result = await mine.publish();
   assert.ok(result !== 'published');
-  assert.deepEqual(result.paths, ['global/n.md']);
-  assert.match(result.diff, /^-one$/m);
-  assert.match(result.diff, /^\+a-change$/m);
   assert.equal(await mine.revision(), head);
   assert.equal(await memory.resolve(main), accepted);
   assert.equal(await git(mine.root, 'write-tree'), index);
@@ -185,7 +203,7 @@ test('publication reports the conflicting commit even when a later commit revert
   assert.equal(await mine.rebaseStopped(), false);
 });
 
-test('publication previews a later conflict against the already replayed commits', async () => {
+test('a later conflict preserves the commits that preceded it', async () => {
   const { open } = await fixture();
   const { workspace: theirs } = await open('theirs');
   await save(theirs, { 'global/a.md': 'zero\n', 'global/n.md': 'one\n' });
@@ -197,14 +215,14 @@ test('publication previews a later conflict against the already replayed commits
   await theirs.publish();
   const result = await mine.publish();
   assert.ok(result !== 'published');
-  assert.deepEqual(result.paths, ['global/n.md']);
-  assert.match(result.diff, /^-first$/m);
-  assert.match(result.diff, /^\+second$/m);
-  assert.match(result.diff, /^\+a-change$/m);
-  assert.doesNotMatch(result.diff, /^-zero$/m);
+  await settleMemory(mine);
+  const archived = await onlyArchivedWorktree(mine);
+  assert.equal(await git(archived, 'show', 'HEAD^:global/a.md'), 'first\n');
+  assert.equal(await git(archived, 'show', 'HEAD:global/a.md'), 'second\n');
+  assert.equal(await git(archived, 'show', 'HEAD:global/n.md'), 'a-change\n');
 });
 
-test('publication retains its conflict preview when main advances during abort', async () => {
+test('publication reports its original conflict when main advances during abort', async () => {
   const { memory, open, hook } = await fixture();
   const { workspace: theirs } = await open('theirs');
   await save(theirs, { 'global/n.md': 'one\n' });
@@ -230,12 +248,10 @@ test('publication retains its conflict preview when main advances during abort',
   const result = await mine.publish();
   assert.ok(result !== 'published');
   assert.equal(result.identity, shown);
-  assert.deepEqual(result.paths, ['global/n.md']);
-  assert.match(result.diff, /^\+a-change$/m);
   assert.equal(await memory.read(main, 'global/n.md'), 'one\n');
 });
 
-test('a failed conflict preview aborts the rebase without changing either branch', async () => {
+test('an index read failure aborts the rebase without changing either branch', async () => {
   const { memory, open, hook } = await fixture();
   const { workspace: theirs } = await open('theirs');
   await save(theirs, { 'global/n.md': 'one\n' });
@@ -249,12 +265,12 @@ test('a failed conflict preview aborts the rebase without changing either branch
   const index = await git(mine.root, 'write-tree');
 
   hook.current = (command, run) => {
-    if (command[0] === 'merge-tree') throw new Error('preview failed');
+    if (command.includes('--unmerged')) throw new Error('index read failed');
 
     return run();
   };
 
-  await assert.rejects(mine.publish(), /preview failed/);
+  await assert.rejects(mine.publish(), /index read failed/);
   assert.equal(await mine.revision(), head);
   assert.equal(await memory.resolve(main), accepted);
   assert.equal(await git(mine.root, 'write-tree'), index);
@@ -268,88 +284,88 @@ test('a failed conflict preview aborts the rebase without changing either branch
   assert.equal(await mine.rebaseStopped(), false);
 });
 
-test('keep mine wins conflicting lines and merges every other change, and discard mine takes main', async () => {
-  for (const decision of ['keep', 'discard'] as const) {
-    const { memory, open, project, begin } = await fixture();
-    const { workspace: theirs } = await open('theirs');
-    const { workspace: mine } = await open('mine');
+test('an ordinary conflict archives the whole local batch and keeps the accepted tree', async () => {
+  const { memory, open, project, begin } = await fixture();
+  const { workspace: theirs } = await open('theirs');
+  const { workspace: mine } = await open('mine');
 
-    const base = {
-      'global/one.md': lines(),
-      'global/two.md': lines(),
-    };
+  const base = {
+    'global/one.md': lines(),
+    'global/two.md': lines(),
+  };
 
-    await save(theirs, base);
-    await theirs.publish();
-    await begin(mine, project);
+  await save(theirs, base);
+  await theirs.publish();
+  await begin(mine, project);
 
-    await save(theirs, {
-      'global/one.md': lines({ 1: 'theirs 1', 3: 'theirs 3' }),
-      'global/two.md': lines({ 1: 'theirs 1' }),
-    });
+  await save(theirs, {
+    'global/one.md': lines({ 1: 'theirs 1', 3: 'theirs 3' }),
+    'global/two.md': lines({ 1: 'theirs 1' }),
+  });
 
-    await theirs.publish();
+  await theirs.publish();
 
-    await save(mine, {
-      'global/one.md': lines({ 1: 'mine 1' }),
-      'global/two.md': lines({ 3: 'mine 3' }),
-      'global/three.md': 'Mine only.',
-    });
+  await save(mine, {
+    'global/one.md': lines({ 1: 'mine 1' }),
+    'global/two.md': lines({ 3: 'mine 3' }),
+    'global/three.md': 'Mine only.',
+  });
 
-    const conflict = await conflictPreview(mine);
-    assert.deepEqual(conflict.paths, ['global/one.md']);
-    assert.match(conflict.diff, /^--- global\/one\.md$/m);
-    assert.match(conflict.diff, /^\+mine 1$/m);
-    assert.doesNotMatch(conflict.diff, /theirs/);
-    await mine.resolveConflict(decision, conflict.identity);
+  await expectConflict(mine);
+  await settleMemory(mine);
+  const archive = await onlyArchivedWorktree(mine);
 
-    if (decision === 'keep') {
-      assert.equal(await mine.publish(), 'published');
+  for (const [path, text] of Object.entries({
+    'global/one.md': lines({ 1: 'mine 1' }),
+    'global/two.md': lines({ 3: 'mine 3' }),
+    'global/three.md': 'Mine only.',
+  }))
+    assert.equal(await readFile(join(archive, path), 'utf8'), text);
 
-      assert.equal(
-        await memory.read(main, 'global/one.md'),
-        lines({ 1: 'mine 1', 3: 'theirs 3' }),
-      );
+  assert.equal(
+    await memory.read(main, 'global/one.md'),
+    lines({ 1: 'theirs 1', 3: 'theirs 3' }),
+  );
 
-      assert.equal(
-        await memory.read(main, 'global/two.md'),
-        lines({ 1: 'theirs 1', 3: 'mine 3' }),
-      );
+  assert.equal(
+    await memory.read(main, 'global/two.md'),
+    lines({ 1: 'theirs 1' }),
+  );
 
-      assert.equal(await memory.read(main, 'global/three.md'), 'Mine only.');
-    } else {
-      assert.equal(await mine.revision(), await memory.resolve(main));
-
-      assert.equal(
-        await readFile(join(mine.root, 'global/one.md'), 'utf8'),
-        lines({ 1: 'theirs 1', 3: 'theirs 3' }),
-      );
-
-      assert.equal(await mine.publish(), 'published');
-    }
-  }
+  await assert.rejects(memory.read(main, 'global/three.md'));
+  await assertSettled(mine);
 });
 
-test('a recovery that still waits keeps its key across new previews, and a changed preview or a later recovery takes another', async () => {
-  const { open } = await fixture();
+test('repeated settlement keeps the same archive and a new draft gets its own', async () => {
+  const { open, memory } = await fixture();
   const { workspace } = await open('first');
-  const note = join(workspace.root, 'global/pending.md');
-  await writeFile(note, 'unsaved\n');
-  const { recovery: first } = await settleMemory(workspace);
-  assert.equal(first?.kind, 'pending');
-  const { recovery: again } = await settleMemory(workspace);
-  assert.deepEqual(again, first);
-  assert.notEqual(again, first);
-  assert.equal(recoveryKey(again!), recoveryKey(first));
-  await writeFile(note, 'unsaved, then edited\n');
-  const { recovery: edited } = await settleMemory(workspace);
-  assert.notEqual(recoveryKey(edited!), recoveryKey(first));
-  await workspace.discardPending();
-  assert.equal((await settleMemory(workspace)).recovery, undefined);
-  await writeFile(note, 'unsaved\n');
-  const { recovery: repeated } = await settleMemory(workspace);
-  assert.deepEqual(repeated, first);
-  assert.notEqual(recoveryKey(repeated!), recoveryKey(first));
+  const note = 'global/pending.md';
+  const file = join(workspace.root, note);
+  await writeFile(file, 'unsaved\n');
+  await settleMemory(workspace);
+  const [first] = await pendingMemoryArchives(workspace);
+  assert.ok(first);
+  await settleMemory(workspace);
+  assert.deepEqual(await pendingMemoryArchives(workspace), [first]);
+  await writeFile(file, 'next draft\n');
+  await settleMemory(workspace);
+  const ids = await pendingMemoryArchives(workspace);
+  assert.equal(ids.length, 2);
+  const second = ids.find((id) => id !== first);
+  assert.ok(second);
+
+  assert.equal(
+    await readFile(join(archivedWorktree(workspace, first), note), 'utf8'),
+    'unsaved\n',
+  );
+
+  assert.equal(
+    await readFile(join(archivedWorktree(workspace, second), note), 'utf8'),
+    'next draft\n',
+  );
+
+  await assert.rejects(memory.read(main, note));
+  await assertSettled(workspace);
 });
 
 const index = 'global/MEMORY.md';
@@ -385,30 +401,29 @@ async function indexEdits(
   return { mine, theirs, published: await mine.publish() };
 }
 
-test('an index line both sides reword stops publication, and keep or discard leaves one wording', async () => {
-  for (const decision of ['keep', 'discard'] as const) {
-    const f = await fixture();
+test('an index line both sides reword archives the original and keeps the accepted wording', async () => {
+  const f = await fixture();
 
-    const { mine, published } = await indexEdits(
-      f,
-      ['one', 'two by theirs', 'three'],
-      ['one', 'two by mine', 'three'],
-    );
+  const { mine, published } = await indexEdits(
+    f,
+    ['one', 'two by theirs', 'three'],
+    ['one', 'two by mine', 'three'],
+  );
 
-    assert.ok(published !== 'published');
-    assert.deepEqual(published.paths, [index]);
-    await mine.resolveConflict(decision, published.identity);
-    assert.equal(await mine.publish(), 'published');
+  assert.ok(published !== 'published');
+  await settleMemory(mine);
 
-    assert.equal(
-      await f.memory.read(main, index),
-      indexOf(
-        'one',
-        `two by ${decision === 'keep' ? 'mine' : 'theirs'}`,
-        'three',
-      ),
-    );
-  }
+  assert.equal(
+    await readFile(join(await onlyArchivedWorktree(mine), index), 'utf8'),
+    indexOf('one', 'two by mine', 'three'),
+  );
+
+  assert.equal(
+    await f.memory.read(main, index),
+    indexOf('one', 'two by theirs', 'three'),
+  );
+
+  await assertSettled(mine);
 });
 
 test('rewordings of neighboring index lines and an addition beside them publish without a conflict', async () => {
@@ -458,26 +473,7 @@ test("an index removal their change already made publishes nothing over main's c
   assert.equal(await f.memory.resolve(main), await theirs.revision());
 });
 
-test('keep mine on an index conflict keeps their change beside it', async () => {
-  const f = await fixture();
-
-  const { mine, published } = await indexEdits(
-    f,
-    ['one', 'two by theirs', 'three', 'four by theirs'],
-    ['one', 'two by mine', 'three by mine'],
-  );
-
-  assert.ok(published !== 'published');
-  await mine.resolveConflict('keep', published.identity);
-  assert.equal(await mine.publish(), 'published');
-
-  assert.equal(
-    await f.memory.read(main, index),
-    indexOf('one', 'two by mine', 'three by mine', 'four by theirs'),
-  );
-});
-
-test('keep mine on a conflicting note leaves an index the merge settles as merged', async () => {
+test('a conflicting note archives its original index and keeps the accepted index', async () => {
   const f = await fixture();
   const note = 'global/note.md';
 
@@ -489,16 +485,23 @@ test('keep mine on a conflicting note leaves an index the merge settles as merge
   );
 
   assert.ok(published !== 'published');
-  assert.deepEqual(published.paths, [note]);
-  await mine.resolveConflict('keep', published.identity);
-  assert.equal(await mine.publish(), 'published');
+  await settleMemory(mine);
+  const archive = await onlyArchivedWorktree(mine);
+
+  assert.equal(
+    await readFile(join(archive, index), 'utf8'),
+    indexOf('one', 'three'),
+  );
+
+  assert.equal(await readFile(join(archive, note), 'utf8'), 'mine\n');
 
   assert.equal(
     await f.memory.read(main, index),
     indexOf('one', 'three by theirs'),
   );
 
-  assert.equal(await f.memory.read(main, note), 'mine\n');
+  assert.equal(await f.memory.read(main, note), 'theirs\n');
+  await assertSettled(mine);
 });
 
 test('initialize drops the union merge an older repository set on its indexes', async () => {
@@ -518,23 +521,21 @@ test('initialize drops the union merge an older repository set on its indexes', 
   assert.ok(published !== 'published');
 });
 
-for (const [name, conflictingPath, myFiles, theirFiles, keptFiles] of [
+for (const [name, conflictingPath, myFiles, theirFiles] of [
   [
-    'keep mine keeps its directory at a file/directory conflict',
+    'archival preserves the local directory at a file/directory conflict',
     'global/x',
     { 'global/x/y.md': 'mine\n' },
     { 'global/x': 'theirs\n' },
-    { 'global/x/y.md': 'mine\n' },
   ],
   [
-    'keep mine keeps its file at a file/directory conflict',
+    'archival preserves the local file at a file/directory conflict',
     'global/x',
     { 'global/x': 'mine\n' },
     { 'global/x/y.md': 'theirs\n' },
-    { 'global/x': 'mine\n' },
   ],
   [
-    'keep mine preserves literal paths and existing tilde names',
+    'archival preserves literal paths and existing tilde names',
     'global/x[1]',
     {
       'global/x[1]': 'mine\n',
@@ -542,11 +543,6 @@ for (const [name, conflictingPath, myFiles, theirFiles, keptFiles] of [
     },
     {
       'global/x[1]/y.md': 'theirs\n',
-      'global/x1': 'literal-neighbor\n',
-    },
-    {
-      'global/x[1]': 'mine\n',
-      'global/x[1]~HEAD': 'user-named\n',
       'global/x1': 'literal-neighbor\n',
     },
   ],
@@ -558,21 +554,36 @@ for (const [name, conflictingPath, myFiles, theirFiles, keptFiles] of [
     await save(mine, { ...myFiles, 'global/mine.md': 'mine-only\n' });
     await save(theirs, { ...theirFiles, 'global/theirs.md': 'theirs-only\n' });
     await theirs.publish();
-    const conflict = await conflictPreview(mine);
-    assert.deepEqual(conflict.paths, [conflictingPath]);
-    await mine.resolveConflict('keep', conflict.identity);
-    assert.equal(await mine.publish(), 'published');
+    await expectConflict(mine);
+    await settleMemory(mine);
+    const archive = await onlyArchivedWorktree(mine);
+
+    assert.ok(
+      await git(
+        archive,
+        '--literal-pathspecs',
+        'ls-tree',
+        'HEAD',
+        '--',
+        conflictingPath,
+      ),
+    );
+
+    for (const [path, text] of Object.entries({
+      ...myFiles,
+      'global/mine.md': 'mine-only\n',
+    }))
+      assert.equal(await readFile(join(archive, path), 'utf8'), text);
 
     const expectedFiles = {
-      ...keptFiles,
-      'global/mine.md': 'mine-only\n',
+      ...theirFiles,
       'global/theirs.md': 'theirs-only\n',
     };
 
-    for (const [path, text] of Object.entries(expectedFiles)) {
+    for (const [path, text] of Object.entries(expectedFiles))
       assert.equal(await readFile(join(mine.root, path), 'utf8'), text);
-      assert.equal(await memory.read(main, path), text);
-    }
+
+    await assertSettled(mine);
 
     assert.deepEqual(
       (await git(memory.root, 'ls-tree', '-r', '--name-only', '-z', main))
@@ -584,7 +595,7 @@ for (const [name, conflictingPath, myFiles, theirFiles, keptFiles] of [
   });
 }
 
-test('keep mine carries no markers through a rename on either side', async () => {
+test('archival keeps the original bytes through a rename conflict on either side', async () => {
   for (const renamer of ['theirs', 'mine'] as const) {
     const { memory, open, project, begin } = await fixture();
     const { workspace: theirs } = await open('theirs');
@@ -612,22 +623,32 @@ test('keep mine carries no markers through a rename on either side', async () =>
     }
 
     await theirs.publish();
-    const conflict = await conflictPreview(mine);
-    await mine.resolveConflict('keep', conflict.identity);
-    assert.equal(await mine.publish(), 'published');
-
-    await memory.run(memory.root, ['grep', '-q', '<<<<<<<', main], {
-      codes: [1],
-    });
-
-    await assert.rejects(memory.read(main, 'global/one.md'));
+    await expectConflict(mine);
+    await settleMemory(mine);
+    const archive = await onlyArchivedWorktree(mine);
 
     assert.equal(
-      await memory.read(main, 'global/renamed.md'),
-      renamer === 'theirs'
-        ? lines({ 2: 'mine 2' })
-        : lines({ 2: 'mine 2', 4: 'theirs 4' }),
+      await readFile(
+        join(
+          archive,
+          renamer === 'theirs' ? 'global/one.md' : 'global/renamed.md',
+        ),
+        'utf8',
+      ),
+      lines({ 2: 'mine 2' }),
     );
+
+    assert.equal(
+      await memory.read(
+        main,
+        renamer === 'theirs' ? 'global/renamed.md' : 'global/one.md',
+      ),
+      renamer === 'theirs'
+        ? lines({ 2: 'theirs 2' })
+        : lines({ 2: 'theirs 2', 4: 'theirs 4' }),
+    );
+
+    await assertSettled(mine);
   }
 });
 
@@ -668,41 +689,12 @@ for (const refusal of [false, true])
     assert.equal(await memory.read(main, 'global/second.md'), 'Second.');
   });
 
-test('keep mine merges against the main it read even when main moves', async () => {
-  const { memory, open, hook } = await fixture();
-  const { workspace: theirs } = await open('theirs');
-  const { workspace: mine } = await open('mine');
-  const { workspace: other } = await open('other');
-  await save(theirs, { 'global/one.md': 'Theirs.\n' });
-  await save(mine, { 'global/one.md': 'Mine.\n' });
-  await save(other, { 'global/other.md': 'Other.' });
-  await theirs.publish();
-  const conflict = await conflictPreview(mine);
-
-  hook.current = async (command, run) => {
-    const result = await run();
-
-    if (command[0] === 'merge-tree') {
-      hook.current = passThrough;
-      await other.publish();
-    }
-
-    return result;
-  };
-
-  await mine.resolveConflict('keep', conflict.identity);
-  assert.equal(await mine.publish(), 'published');
-  assert.equal(await memory.read(main, 'global/one.md'), 'Mine.\n');
-  assert.equal(await memory.read(main, 'global/other.md'), 'Other.');
-});
-
-test('a crash inside keep mine before its reset leaves the worktree clean and the conflict standing', async () => {
+test('an interrupted worktree registration repair preserves the original index and commits', async () => {
   for (const theirPath of ['global/one.md', 'global/one.md/child.md']) {
     const { memory, open, hook } = await fixture();
     const { workspace: theirs } = await open('theirs');
     const { workspace: mine } = await open('mine');
 
-    // their extra note puts the merged tree ahead of my HEAD, which a real index would stage
     await save(theirs, {
       [theirPath]: 'Theirs.\n',
       'global/theirs.md': 'Theirs only.',
@@ -710,7 +702,6 @@ test('a crash inside keep mine before its reset leaves the worktree clean and th
 
     await save(mine, { 'global/one.md': 'Mine.\n' });
     await theirs.publish();
-    const conflict = await conflictPreview(mine);
     const head = await mine.revision();
     const accepted = await memory.resolve(main);
 
@@ -721,30 +712,29 @@ test('a crash inside keep mine before its reset leaves the worktree clean and th
     const indexBefore = await readFile(index);
 
     hook.current = async (command, run) => {
-      const result = await run();
+      if (command[0] === 'worktree' && command[1] === 'repair')
+        throw new Error('crashed');
 
-      if (command[0] === 'commit-tree') throw new Error('crashed');
-
-      return result;
+      return run();
     };
 
-    await assert.rejects(
-      mine.resolveConflict('keep', conflict.identity),
-      /crashed/,
-    );
-
+    await assert.rejects(settleMemory(mine), /crashed/);
     hook.current = passThrough;
-    assert.equal(await mine.revision(), head);
+    assert.equal(await mine.exists(), false);
     assert.equal(await memory.resolve(main), accepted);
     assert.deepEqual(await readFile(index), indexBefore);
+    await settleMemory(mine);
+    await settleMemory(mine);
+    const archive = await onlyArchivedWorktree(mine);
+    assert.equal((await git(archive, 'rev-parse', 'HEAD')).trim(), head);
 
     assert.equal(
-      await readFile(join(mine.root, 'global/one.md'), 'utf8'),
+      await readFile(join(archive, 'global/one.md'), 'utf8'),
       'Mine.\n',
     );
 
-    assert.equal(await mine.isDirty(), false);
-    assert.notEqual(await mine.publish(), 'published');
+    assert.deepEqual(await readFile(index), indexBefore);
+    await assertSettled(mine);
   }
 });
 
@@ -812,7 +802,7 @@ for (const [name, mineChange, theirChange, expected] of [
   ['I delete, they edit', null, lines({ 2: 'theirs 2' }), undefined],
   ['I edit, they delete', lines({ 2: 'mine 2' }), null, lines({ 2: 'mine 2' })],
 ] as const) {
-  test(`keep mine when ${name}`, async () => {
+  test(`archive the conflict when ${name}`, async () => {
     const { memory, open, project, begin } = await fixture();
     const { workspace: theirs } = await open('theirs');
     const { workspace: mine } = await open('mine');
@@ -822,19 +812,30 @@ for (const [name, mineChange, theirChange, expected] of [
     await save(theirs, { 'global/one.md': theirChange });
     await save(mine, { 'global/one.md': mineChange });
     await theirs.publish();
-    const conflict = await conflictPreview(mine);
-    await mine.resolveConflict('keep', conflict.identity);
-    await mine.publish();
+    await expectConflict(mine);
+    await settleMemory(mine);
+    const archive = await onlyArchivedWorktree(mine);
 
     if (expected === undefined)
-      await assert.rejects(memory.read(main, 'global/one.md'));
-    else assert.equal(await memory.read(main, 'global/one.md'), expected);
+      await assert.rejects(readFile(join(archive, 'global/one.md')), {
+        code: 'ENOENT',
+      });
+    else
+      assert.equal(
+        await readFile(join(archive, 'global/one.md'), 'utf8'),
+        expected,
+      );
 
+    if (theirChange === null)
+      await assert.rejects(memory.read(main, 'global/one.md'));
+    else assert.equal(await memory.read(main, 'global/one.md'), theirChange);
+
+    await assertSettled(mine);
     assert.equal(await memory.read(main, 'global/keep.md'), 'Keep.');
   });
 }
 
-test('keep mine keeps their renamed copy of a note I deleted', async () => {
+test('settlement keeps the accepted rename when the local save deleted the note', async () => {
   const { memory, open, project, begin } = await fixture();
   const { workspace: theirs } = await open('theirs');
   const { workspace: mine } = await open('mine');
@@ -844,14 +845,20 @@ test('keep mine keeps their renamed copy of a note I deleted', async () => {
   await save(theirs, { 'global/one.md': null, 'global/renamed.md': lines() });
   await save(mine, { 'global/one.md': null });
   await theirs.publish();
-  const conflict = await conflictPreview(mine);
-  await mine.resolveConflict('keep', conflict.identity);
-  await mine.publish();
+  await expectConflict(mine);
+  await settleMemory(mine);
+  const archive = await onlyArchivedWorktree(mine);
+
+  await assert.rejects(readFile(join(archive, 'global/one.md')), {
+    code: 'ENOENT',
+  });
+
+  await assertSettled(mine);
   assert.equal(await memory.read(main, 'global/renamed.md'), lines());
 });
 
 test('a later writer keeps its edit while a refused turn publishes concurrent additions', async () => {
-  const { memory, open, hook, begin, project } = await fixture();
+  const { memory, open, hook } = await fixture();
   const { workspace: other } = await open('other');
   const path = 'global/later.md';
   await save(other, { [path]: lines() });
@@ -880,159 +887,135 @@ test('a later writer keeps its edit while a refused turn publishes concurrent ad
     return run();
   };
 
-  const settled = await settleMemory(workspace);
-  assert.equal(settled.recovery?.kind, 'pending');
-  assert.match(settled.recovery!.diff, /later edit/);
+  await settleMemory(workspace);
+  const accepted = lines({ 1: 'line 1\nconcurrent\noriginal' });
+  assert.equal(await memory.read(main, path), accepted);
+  assert.equal(await readFile(file, 'utf8'), accepted);
 
   assert.equal(
-    await memory.read(main, path),
-    lines({ 1: 'line 1\nconcurrent\noriginal' }),
-  );
-
-  assert.equal(await readFile(file, 'utf8'), later);
-  await workspace.commit('later writer');
-  assert.equal(await workspace.publish(), 'published');
-  await begin(workspace, project);
-
-  assert.equal(
-    await readFile(file, 'utf8'),
-    lines({ 1: 'line 1\nconcurrent\noriginal', 5: 'later edit' }),
+    await readFile(join(await onlyArchivedWorktree(workspace), path), 'utf8'),
+    later,
   );
 
   assert.equal(
-    await git(memory.root, 'log', '-2', '--format=%s', main),
-    'later writer\nrefused turn\n',
+    await git(memory.root, 'log', '-1', '--format=%s', main),
+    'refused turn\n',
   );
+
+  await assertSettled(workspace);
 });
 
-for (const decision of ['keep', 'discard'] as const)
-  test(`${decision} resolves only the refused snapshot when another writer has pending notes`, async () => {
-    const { memory, open } = await fixture();
-    const { workspace: other } = await open('other');
-    const path = 'global/conflict.md';
-    await save(other, { [path]: 'base' });
-    await other.publish();
-    const { workspace } = await open('source');
-    await writeFile(join(workspace.root, path), 'refused');
+test('settlement preserves a conflicted refused save and a separate pending draft', async () => {
+  const { memory, open } = await fixture();
+  const { workspace: other } = await open('other');
+  const path = 'global/conflict.md';
+  await save(other, { [path]: 'base' });
+  await other.publish();
+  const { workspace } = await open('source');
+  await writeFile(join(workspace.root, path), 'refused');
 
-    await workspace.commitCaptured(
-      (await workspace.capture())!,
-      'refused turn',
-      undefined,
-      true,
-    );
+  await workspace.commitCaptured(
+    (await workspace.capture())!,
+    'refused turn',
+    undefined,
+    true,
+  );
 
-    await save(other, { [path]: 'theirs' });
-    await other.publish();
-    assert.notEqual(await workspace.publish(), 'published');
-    const later = 'global/follow-up.md';
-    await writeFile(join(workspace.root, later), 'later');
-    const { recovery } = await settleMemory(workspace);
-    assert.equal(recovery?.kind, 'conflict');
-    assert.ok(recovery.identity);
-    await workspace.resolveConflict(decision, recovery.identity);
+  await save(other, { [path]: 'theirs' });
+  await other.publish();
+  assert.notEqual(await workspace.publish(), 'published');
+  const later = 'global/follow-up.md';
+  await writeFile(join(workspace.root, later), 'later');
+  const tip = await workspace.revision();
+  await settleMemory(workspace);
+  const ids = await pendingMemoryArchives(workspace);
+  assert.equal(ids.length, 2);
+  assert.ok(ids.includes(tip));
+  const draft = ids.find((id) => id !== tip);
+  assert.ok(draft);
+  assert.equal(await memory.read(tip, path), 'refused');
 
-    assert.equal(
-      await memory.read(main, path),
-      decision === 'keep' ? 'refused' : 'theirs',
-    );
+  assert.equal(
+    await readFile(join(archivedWorktree(workspace, draft), later), 'utf8'),
+    'later',
+  );
 
-    assert.equal(await readFile(join(workspace.root, later), 'utf8'), 'later');
-    await workspace.commit('later writer');
-    assert.equal(await workspace.publish(), 'published');
-    assert.equal(await memory.read(main, later), 'later');
+  assert.equal(await memory.read(main, path), 'theirs');
+  await assert.rejects(memory.read(main, later));
+  await assertSettled(workspace);
+});
 
-    assert.equal(
-      await memory.read(main, path),
-      decision === 'keep' ? 'refused' : 'theirs',
-    );
+test('settlement publishes a later save above a conflicted refusal', async () => {
+  const { open, memory } = await fixture();
+  const { workspace: other } = await open('other');
+  const file = 'global/conflict.md';
+  await save(other, { [file]: 'base' });
+  await other.publish();
+  const { workspace } = await open('mine');
+  await writeFile(join(workspace.root, file), 'refusal');
 
-    assert.equal(
-      await git(memory.root, 'log', '-1', '--format=%s', main),
-      'later writer\n',
-    );
-  });
+  await workspace.commitCaptured(
+    (await workspace.capture())!,
+    'refused',
+    undefined,
+    true,
+  );
 
-for (const decision of ['keep', 'discard'] as const)
-  test(`${decision} preserves a later accepted commit above a conflicted refusal`, async () => {
-    const { open, memory } = await fixture();
-    const { workspace: other } = await open('other');
-    const file = 'global/conflict.md';
-    await save(other, { [file]: 'base' });
-    await other.publish();
-    const { workspace } = await open('mine');
-    await writeFile(join(workspace.root, file), 'refusal');
+  const tip = await workspace.revision();
+  await save(other, { [file]: 'upstream' });
+  await other.publish();
+  await save(workspace, { 'global/later.md': 'later' }, 'later writer');
+  await expectConflict(workspace);
+  await settleMemory(workspace);
+  assert.deepEqual(await pendingMemoryArchives(workspace), [tip]);
+  assert.equal(await memory.read(tip, file), 'refusal');
+  assert.equal(await memory.read(main, file), 'upstream');
+  assert.equal(await memory.read(main, 'global/later.md'), 'later');
 
-    await workspace.commitCaptured(
-      (await workspace.capture())!,
-      'refused',
-      undefined,
-      true,
-    );
+  assert.equal(
+    await git(memory.root, 'log', '-1', '--format=%s', main),
+    'later writer\n',
+  );
 
-    await save(other, { [file]: 'upstream' });
-    await other.publish();
-    await save(workspace, { 'global/later.md': 'later' }, 'later writer');
-    const conflict = await conflictPreview(workspace);
-    await workspace.resolveConflict(decision, conflict.identity);
+  await assertSettled(workspace);
+});
 
-    assert.equal(
-      await memory.read(main, file),
-      decision === 'discard' ? 'upstream' : 'refusal',
-    );
+test('a refused conflict retries preservation against the new accepted head', async () => {
+  const { memory, open, hook } = await fixture();
+  const { workspace: other } = await open('other');
+  const { workspace: mine } = await open('mine');
+  const path = 'global/n.md';
+  await writeFile(join(mine.root, path), 'mine');
 
-    assert.equal(await memory.read(main, 'global/later.md'), 'later');
+  await mine.commitCaptured(
+    (await mine.capture())!,
+    'refused',
+    undefined,
+    true,
+  );
 
-    assert.equal(
-      await git(memory.root, 'log', '-1', '--format=%s', main),
-      'later writer\n',
-    );
-  });
+  const tip = await mine.revision();
+  await save(other, { [path]: 'first' });
+  await other.publish();
+  const shown = await expectConflict(mine);
+  assert.equal(shown.identity, await memory.resolve(main));
+  await save(other, { [path]: 'second' });
 
-for (const decision of ['keep', 'discard'] as const)
-  test(`a refusal cannot retry ${decision} against a publication that won the ref update`, async () => {
-    const { memory, open, hook } = await fixture();
-    const { workspace: other } = await open('other');
-    const { workspace: mine } = await open('mine');
-    const path = 'global/n.md';
-    await writeFile(join(mine.root, path), 'mine');
+  hook.current = async (command, run) => {
+    if (command.join(' ') === 'update-ref --stdin') {
+      hook.current = passThrough;
+      await other.publish();
+    }
 
-    await mine.commitCaptured(
-      (await mine.capture())!,
-      'refused',
-      undefined,
-      true,
-    );
+    return run();
+  };
 
-    const base = await mine.refusalBase();
-    assert.ok(base);
-    await save(other, { [path]: 'first' });
-    await other.publish();
-    const shown = await conflictPreview(mine);
-    assert.equal(shown.identity, await memory.resolve(main));
-    await save(other, { [path]: 'second' });
-
-    hook.current = async (command, run) => {
-      if (command.join(' ') === 'update-ref --stdin') {
-        hook.current = passThrough;
-        await other.publish();
-      }
-
-      return run();
-    };
-
-    assert.equal(await mine.resolveConflict(decision, shown.identity), false);
-    assert.equal(await mine.refusalBase(), base);
-    assert.equal(await memory.read(main, path), 'second');
-    const fresh = await conflictPreview(mine);
-    assert.equal(fresh.identity, await other.revision());
-    assert.equal(await mine.resolveConflict(decision, fresh.identity), true);
-
-    assert.equal(
-      await memory.read(main, path),
-      decision === 'keep' ? 'mine' : 'second',
-    );
-  });
+  await settleMemory(mine);
+  assert.deepEqual(await pendingMemoryArchives(mine), [tip]);
+  assert.equal(await memory.read(tip, path), 'mine');
+  assert.equal(await memory.read(main, path), 'second');
+  await assertSettled(mine);
+});
 
 test('a refusal retry resumes after the last atomic publication', async () => {
   const { memory, hook, open } = await fixture();
@@ -1128,8 +1111,8 @@ test('alignment resumes if the checkout reached main before the refusal ref was 
   assert.equal(await memory.read(main, 'global/theirs.md'), 'theirs');
 });
 
-test('a decision on the first refused commit leaves a separate conflict for the next one', async () => {
-  const { memory, open } = await fixture();
+test('a refusal sequence resumes after archiving its first conflicted save', async () => {
+  const { memory, open, hook } = await fixture();
   const { workspace: other } = await open('other');
 
   const first = 'global/first.md',
@@ -1147,19 +1130,44 @@ test('a decision on the first refused commit leaves a separate conflict for the 
     true,
   );
 
+  const firstTip = await workspace.revision();
   await save(workspace, { [second]: 'accepted second' }, 'later acceptance');
   await save(other, { [first]: 'first upstream', [second]: 'second upstream' });
   await other.publish();
-  const one = await workspace.publish();
-  assert.ok(one !== 'published');
-  assert.deepEqual(one.paths, [first]);
-  await workspace.resolveConflict('discard', one.identity);
-  const two = await workspace.publish();
-  assert.ok(two !== 'published');
-  assert.deepEqual(two.paths, [second]);
-  await workspace.resolveConflict('keep', two.identity);
+  const secondTip = await workspace.revision();
+
+  hook.current = async (args, run, { cwd }) => {
+    const result = await run();
+
+    if (
+      cwd === workspace.root &&
+      args.join(' ') === 'update-ref --stdin' &&
+      result.code === 0
+    ) {
+      hook.current = passThrough;
+
+      throw new Error('stopped after archiving the first save');
+    }
+
+    return result;
+  };
+
+  await assert.rejects(settleMemory(workspace), /stopped after archiving/);
+  assert.equal(await workspace.refusalBase(), firstTip);
+  assert.deepEqual(await pendingMemoryArchives(workspace), [firstTip]);
+  assert.equal(await memory.read(firstTip, first), 'refused first');
+  await settleMemory(workspace);
+
+  assert.deepEqual(
+    (await pendingMemoryArchives(workspace)).sort(),
+    [firstTip, secondTip].sort(),
+  );
+
+  assert.equal(await memory.read(firstTip, first), 'refused first');
+  assert.equal(await memory.read(secondTip, second), 'accepted second');
   assert.equal(await memory.read(main, first), 'first upstream');
-  assert.equal(await memory.read(main, second), 'accepted second');
+  assert.equal(await memory.read(main, second), 'second upstream');
+  await assertSettled(workspace);
 });
 
 test('a failed dirty check after publication cannot classify the checkout as clean', async () => {
@@ -1195,7 +1203,18 @@ test('a failed dirty check after publication cannot classify the checkout as cle
 
   await assert.rejects(settleMemory(workspace), /status unavailable/);
   assert.equal(await memory.read(main, 'global/refused.md'), 'accepted');
-  assert.match((await settleMemory(workspace)).recovery!.diff, /late/);
+  await settleMemory(workspace);
+
+  assert.equal(
+    await readFile(
+      join(await onlyArchivedWorktree(workspace), 'global/late.md'),
+      'utf8',
+    ),
+    'late',
+  );
+
+  await assert.rejects(memory.read(main, 'global/late.md'));
+  await assertSettled(workspace);
 });
 
 const agentSave =
@@ -1208,97 +1227,7 @@ const saveOther = (
 
 const notePath = 'global/note.md';
 
-test('settlement combines same-line edits to a note and its index without handing off resolved edits', async () => {
-  const { memory, open, project, begin } = await fixture();
-  const { workspace: other } = await open('other');
-  const tail = 'x'.repeat(5940);
-
-  await saveOther(other, {
-    [index]: indexOf('one', 'two', 'three', tail, 'Checks'),
-    [notePath]: lines(),
-  });
-
-  await other.publish();
-  const { workspace: mine } = await open('mine');
-
-  await saveOther(other, {
-    [index]: indexOf('one', '3', tail, 'Node 24 checks'),
-    [notePath]: lines({ 1: 'Use Node 24', 5: 'accepted tail' }),
-  });
-
-  await other.publish();
-
-  await save(
-    mine,
-    {
-      [index]: indexOf('one', 'three', tail, 'Pre-commit checks'),
-      [notePath]: lines({ 1: 'Check before commit' }),
-    },
-    agentSave,
-  );
-
-  const label = 'Run all pre-commit checks on Node 24';
-  let calls = 0;
-
-  memory.reconcile = async (parts) => {
-    calls++;
-
-    assert.deepEqual(parts, [
-      {
-        id: 0,
-        file: 0,
-        index: true,
-        base: '- Checks\n',
-        accepted: '- Node 24 checks\n',
-        mine: '- Pre-commit checks\n',
-      },
-      {
-        id: 1,
-        file: 1,
-        index: false,
-        base: 'line 1\n',
-        accepted: 'Use Node 24\n',
-        mine: 'Check before commit\n',
-      },
-    ]);
-
-    return ['- ' + label, 'Use Node 24 before commit'];
-  };
-
-  const settled = await settleMemory(mine);
-  assert.equal(settled.failure, undefined);
-  assert.equal(settled.recovery, undefined);
-  assert.equal(calls, 1);
-
-  assert.equal(
-    await memory.read(main, index),
-    indexOf('one', '3', tail, label),
-  );
-
-  assert.equal(
-    await memory.read(main, notePath),
-    lines({ 1: 'Use Node 24 before commit', 5: 'accepted tail' }),
-  );
-
-  assert.equal(
-    (await git(memory.root, 'log', '-1', '--format=%B', main)).trim(),
-    agentSave,
-  );
-
-  for (const workspace of [other, mine]) {
-    const { revision, scope } = await begin(workspace, project);
-    assert.equal(revision, await memory.resolve(main));
-
-    assert.match(
-      await memory.snapshot(revision, workspace.root, scope),
-      /exceeds the inline budget/,
-    );
-
-    assert.equal(await workspace.isDirty(), false);
-  }
-});
-
-test('a rejected catch-up leaves the commit for recovery without retrying at settlement', async () => {
+test('a rejected catch-up archives the commit without retrying at settlement', async () => {
   const { memory, open, project } = await fixture();
   const { workspace: other } = await open('other');
   const { workspace: mine } = await open('mine');
@@ -1325,12 +1254,17 @@ test('a rejected catch-up leaves the commit for recovery without retrying at set
     /conflict/,
   );
 
-  const result = await settleMemory(mine);
-  assert.equal(result.recovery?.kind, 'conflict');
-  assert.equal(calls, 1);
-  assert.equal(await mine.revision(), head);
+  await settleMemory(mine);
+
+  assert.equal(
+    (await git(await onlyArchivedWorktree(mine), 'rev-parse', 'HEAD')).trim(),
+    head,
+  );
+
+  assert.equal(await memory.read(head, notePath), 'local\n');
   assert.equal(await memory.resolve(main), accepted);
-  assert.equal(await mine.isDirty(), false);
+  await assertSettled(mine);
+  assert.equal(calls, 1);
 });
 
 test('closing cancels an in-flight reconciliation and rejects a late reply', async () => {
@@ -1349,11 +1283,16 @@ test('closing cancels an in-flight reconciliation and rejects a late reply', asy
     return ['late result'];
   };
 
-  const { recovery } = await settleMemory(mine);
+  await settleMemory(mine);
   assert.equal(seen?.aborted, true);
-  assert.equal(recovery?.kind, 'conflict');
   assert.equal(await memory.read(main, notePath), 'published');
-  assert.equal(await readFile(join(mine.root, notePath), 'utf8'), 'local');
+
+  assert.equal(
+    await readFile(join(await onlyArchivedWorktree(mine), notePath), 'utf8'),
+    'local',
+  );
+
+  await assertSettled(mine);
 });
 
 test('the index passage omits a line removed on both sides of a rewrite', async () => {
@@ -1374,7 +1313,9 @@ test('the index passage omits a line removed on both sides of a rewrite', async 
     return ['- Combined'];
   };
 
-  assert.equal((await settleMemory(mine)).recovery, undefined);
+  await settleMemory(mine);
+  assert.deepEqual(await pendingMemoryArchives(mine), []);
+  await assertSettled(mine);
   assert.equal(await memory.read(main, index), indexOf('Combined'));
 });
 
@@ -1409,13 +1350,18 @@ for (const retry of ['accepted', 'rejected'])
 
     if (retry === 'rejected') {
       await assert.rejects(setup, /conflict/);
-      const { recovery } = await settleMemory(mine);
-      assert.equal(recovery?.kind, 'conflict');
-      assert.equal(await mine.revision(), head);
-      assert.ok(recovery.identity);
-      assert.ok(await mine.resolveConflict('keep', recovery.identity));
-      assert.equal(await mine.publish(), 'published');
-      assert.equal(await memory.read(main, notePath), 'local\n');
+      await settleMemory(mine);
+
+      assert.equal(
+        (
+          await git(await onlyArchivedWorktree(mine), 'rev-parse', 'HEAD')
+        ).trim(),
+        head,
+      );
+
+      assert.equal(await memory.read(head, notePath), 'local\n');
+      assert.equal(await memory.read(main, notePath), 'second\n');
+      await assertSettled(mine);
     } else {
       assert.equal((await setup).revision, await memory.resolve(main));
       assert.equal(await memory.read(main, notePath), 'second and local\n');
@@ -1453,13 +1399,19 @@ test('a refused turn reconciles from its saved tree without overwriting a later 
     return [''];
   };
 
-  const result = await settleMemory(mine);
-  assert.equal(result.recovery?.kind, 'pending');
+  await settleMemory(mine);
   assert.equal(await memory.read(main, notePath), 'end\r\n');
-  assert.equal(await readFile(file, 'utf8'), 'later');
+  assert.equal(await readFile(file, 'utf8'), 'end\r\n');
+
+  assert.equal(
+    await readFile(join(await onlyArchivedWorktree(mine), notePath), 'utf8'),
+    'later',
+  );
+
+  await assertSettled(mine);
 });
 
-test('a refused conflict lists only the unresolved note when its index merges', async () => {
+test('a refused conflict archives its original note and index when the model is unavailable', async () => {
   const { memory, open } = await fixture();
   const { workspace: other } = await open('other');
   await saveOther(other, { [index]: indexOf('one', 'two', 'three') });
@@ -1490,9 +1442,18 @@ test('a refused conflict lists only the unresolved note when its index merges', 
     throw new Error('unavailable');
   };
 
-  const { recovery } = await settleMemory(mine);
-  assert.deepEqual(recovery?.paths, [notePath]);
+  const tip = await mine.revision();
+  await settleMemory(mine);
+  assert.deepEqual(await pendingMemoryArchives(mine), [tip]);
   assert.equal(calls, 1);
   assert.equal(await memory.resolve(main), before);
-  assert.equal(await memory.read(await mine.revision(), notePath), 'mine\n');
+  assert.equal(await memory.read(tip, notePath), 'mine\n');
+  assert.equal(await memory.read(tip, index), indexOf('one', 'three'));
+
+  assert.equal(
+    await memory.read(main, index),
+    indexOf('one', 'three by theirs'),
+  );
+
+  await assertSettled(mine);
 });

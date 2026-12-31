@@ -4,7 +4,6 @@ import { rm } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { temporaryIndex } from './index-files.js';
 import { mergeIndex, type Passage } from './merge.js';
-import type { Workspace } from './workspace.js';
 import type { Memory } from './memory.js';
 import { indexNote } from './names.js';
 
@@ -43,120 +42,15 @@ export function publicationAttempt(
 
         if (!deadline.aborted) return result;
       } catch {
-        // an unavailable agent leaves the original conflict for manual recovery.
+        // an unavailable agent leaves the original conflict for archival.
         return;
       }
     },
   };
 }
 
-async function changedFiles(
-  { memory, root }: Workspace,
-  from: string,
-  to: string,
-  filter: string[] = [],
-) {
-  return (
-    await memory.git(root, [
-      'diff',
-      '--no-renames',
-      ...filter,
-      '--name-only',
-      '-z',
-      from,
-      to,
-      '--',
-    ])
-  )
-    .split('\0')
-    .filter(Boolean);
-}
-
-export async function previewDiff(
-  workspace: Workspace,
-  parent: string,
-  snapshot: string,
-  base: string,
-  head: string,
-) {
-  const indexes = async (from: string, to: string) => {
-    const paths = (await changedFiles(workspace, from, to)).filter(
-      (path) => posix.basename(path) === indexNote,
-    );
-
-    return paths.length ? workspace.patch([from, to], paths) : '';
-  };
-
-  const stopped = await workspace.patch([parent, snapshot]);
-  const decision = await indexes(base, head);
-
-  if (!decision || decision === (await indexes(parent, snapshot)))
-    return stopped;
-
-  return (
-    'Stopped save:\n' + stopped + '\nIndex changes for Keep Mine:\n' + decision
-  );
-}
-
 function isText(bytes: Buffer) {
   return !bytes.includes(0) && isUtf8(bytes);
-}
-
-/** the same literal paths and inputs govern both the preview and Keep Mine. */
-export async function indexMerges(
-  workspace: Workspace,
-  base: string,
-  head: string,
-  latest: string,
-  keepMine: boolean,
-) {
-  const { memory, root } = workspace;
-
-  const changed = async (revision: string) =>
-    (
-      await changedFiles(workspace, base, revision, ['--diff-filter=AM'])
-    ).filter((path) => posix.basename(path) === indexNote);
-
-  const mine = new Set(await changed(head));
-  const results = new Map<string, string>();
-
-  const read = async (revision: string, path: string) =>
-    (await memory.run(root, ['cat-file', 'blob', revision + ':' + path]))
-      .stdout;
-
-  for (const path of await changed(latest)) {
-    if (!mine.has(path)) continue;
-
-    const entry = await memory.git(root, [
-      '--literal-pathspecs',
-      'ls-tree',
-      '-z',
-      base,
-      '--',
-      path,
-    ]);
-
-    // a replaced directory has no base file, just like an add/add in replay.
-    const original = /^\d+ blob /.test(entry)
-      ? await read(base, path)
-      : undefined;
-
-    const accepted = await read(latest, path);
-    const local = await read(head, path);
-
-    if ([original, accepted, local].some((b) => b && !isText(b))) continue;
-
-    const merged = mergeIndex(
-      original?.toString(),
-      accepted.toString(),
-      local.toString(),
-      keepMine,
-    );
-
-    if (merged !== undefined) results.set(path, merged);
-  }
-
-  return results;
 }
 
 /** git caps the conflict count at 127 and refuses binary content with 255. */
@@ -288,8 +182,9 @@ export async function resolveNotes(
     let draft: string | undefined;
 
     if (!index && base) {
+      // Git 2.53.0 aborts `merge-file --object-id` inside a linked worktree.
       const diff = await memory.run(
-        root,
+        memory.root,
         [
           'merge-file',
           '--object-id',
@@ -326,7 +221,7 @@ export async function resolveNotes(
         passages.length = start;
 
         const union = await memory.run(
-          root,
+          memory.root,
           ['merge-file', '--object-id', '--union', ours, base, theirs],
           { codes: conflictCounts },
         );

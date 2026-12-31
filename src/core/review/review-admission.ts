@@ -4,7 +4,6 @@ import { controlWindow } from '../../persistence/control-window.js';
 import type { ReviewCarried } from '../coordination/coordination-state.js';
 import type { ConversationPauses } from '../coordination/conversation-pauses.js';
 import type { DeliveryHost } from '../delivery-host.js';
-import { recoveryNotice } from '../memory-settlement.js';
 import type { PromptDelivery, TypedReviewResult } from '../prompt-delivery.js';
 import type { PullRequestRepair } from '../repository/pr-repair.js';
 import type { SessionLink } from '../session-link.js';
@@ -89,12 +88,15 @@ export class ReviewAdmission {
     const { reviewTurns } = this.delivery;
     let binding: RequestBinding | undefined;
     let parked: BoundReview | undefined;
+    let admitted = false;
     let settled: boolean;
 
     try {
       settled = await run({
         operate: (rounds) =>
           reviewTurns.operation(async () => {
+            admitted = true;
+
             if (this.host.cancelled()) return;
 
             const stop = (this.typedStop = new AbortController());
@@ -144,8 +146,8 @@ export class ReviewAdmission {
         this.host.failed(true);
       }
 
-      // a background refusal taken through an earlier Escape's hold serves only a parked correction
-      if (!parked && this.delivery.automaticHeld)
+      // a background refusal serves only a parked correction, whether an earlier Escape's hold or an unbound checkout left it queued
+      if (!parked && (this.delivery.automaticHeld || (admitted && !binding)))
         this.delivery.dropHeldSwitch();
     }
 
@@ -186,10 +188,7 @@ export class ReviewAdmission {
     deadline = Date.now() + controlWindow,
     evidence: ReviewCarried = {},
   ): Promise<void> => {
-    const { phase, recovery } = this.host.snapshot();
-
-    if (!this.host.opening() && phase === 'recovery' && recovery)
-      throw new Error(recoveryNotice(recovery));
+    const { phase } = this.host.snapshot();
 
     if (this.host.opening() || (phase !== 'idle' && phase !== 'running'))
       throw new Error(

@@ -34,7 +34,6 @@ import type { PagePosition } from './scroll-page-layout.js';
 
 interface Props {
   request: UserRequest;
-  recovering?: boolean;
   preview?: PreviewPane;
   previewHandle?: RefObject<PreviewHandle | null>;
   active?: boolean;
@@ -87,7 +86,6 @@ function questionHint({ multiple, options }: Question) {
 
 export function Request({
   request,
-  recovering = false,
   preview,
   previewHandle,
   width,
@@ -126,7 +124,7 @@ export function Request({
   const ready = useKeysReady(active);
   const approval = request.kind === 'approval';
   // no Witch turn owns the request, so Ctrl+C answers it instead
-  const independent = recovering || !!request.replayed;
+  const independent = !!request.replayed;
   const form = !request.url || !!request.schema;
   const questions = approval ? undefined : request.questions;
   const question = questions?.[questionIndex];

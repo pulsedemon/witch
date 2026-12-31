@@ -1,5 +1,9 @@
 import { tmpdir } from 'node:os';
-import { settleMemory } from './memory-settlement.js';
+import {
+  memoryArchiveNotices,
+  MemoryPublicationError,
+  settleMemory,
+} from './memory-settlement.js';
 import { RuntimeSwitch } from './runtime-switch.js';
 import { recoverHandoff } from './handoff.js';
 import { SessionLink, type LinkJobs } from './session-link.js';
@@ -10,13 +14,11 @@ import { PullRequestRepair } from './repository/pr-repair.js';
 import { Compaction } from './compaction.js';
 import { Attachments, unnumbered } from './attachments.js';
 import {
-  agentLabel,
   holdsForNativeRun,
   initialSnapshot,
   updatedSnapshot,
   type Snapshot,
 } from './snapshot.js';
-import { randomUUID } from 'node:crypto';
 import type { AgentRegistration } from '../agents/registry.js';
 import { errorMessage, failureOf, Refusal } from '../errors.js';
 import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
@@ -28,8 +30,8 @@ import type { ConversationStore, StateStore } from '../persistence/store.js';
 import { ConversationOutput } from './conversation-output.js';
 import { prepareLaunch, type Launch } from './startup-recovery.js';
 import { editInVSCode } from './editor.js';
-import { editNote, memoryView, recoverMemory } from './memory-actions.js';
-import { NoTurnRuns, saveHold } from './no-turn-runs.js';
+import { editNote, memoryView } from './memory-actions.js';
+import { NoTurnRuns } from './no-turn-runs.js';
 import { listFiles } from './files.js';
 import { questionReply } from './prompts.js';
 import type { WorkTreeChanges } from './repository/work-tree-changes.js';
@@ -44,12 +46,7 @@ import { installNotices } from './repository/install-refresh.js';
 import { runMergeCleanup, type MergeCleanup } from './repository/merged.js';
 import { PentacleActivity } from './pentacle-activity.js';
 import { CleanupStops, type CleanupWork } from './cleanup-stops.js';
-import {
-  adoptMoved,
-  commitNotes,
-  startActivity,
-  type Activity,
-} from './activity.js';
+import { adoptionOnOpen, startActivity, type Activity } from './activity.js';
 import type { ReviewDirectories, ReviewRequest } from './review/review-host.js';
 import type { TypedOptions } from './review/review-admission.js';
 import { FileReviews } from './review/file-reviews.js';
@@ -87,40 +84,24 @@ export class Coordinator {
   private task?: Promise<unknown>;
   private operationStop = new AbortController();
   private readonly stopped = () => this.operationStop.signal.aborted;
-  /** memory recovery must keep a failed turn's queue held for the composer. */
   private turnFailed = false;
   private readonly halted = () => !!this.snapshot.error || this.turnFailed;
-  /** counts admitted operations, so a waiting choice can tell another one ran. */
   private operations = 0;
   private stops = 0;
   private readonly pendingStops = new Set<Promise<void>>();
-  /** counts native run starts, so a run's save can tell another one began. */
   private nativeStarts = 0;
-  private readonly runs = new NoTurnRuns({
-    record: () => this.record,
-    workspace: () => this.workspace,
-    idle: () =>
-      this.snapshot.phase === 'idle' &&
-      !this.task &&
-      !this.snapshot.sourceReserved,
-    busy: () => !!this.task || !!this.snapshot.sourceReserved,
-    save: () => {
-      if (!this.files?.closed) this.persist(this.save());
-    },
-    warn: (text, workspace, save) => {
-      if (this.workspace === workspace && !this.closed)
-        this.notice(text, { warning: true, save });
-    },
-    label: (agent) => agentLabel(this.snapshot.agents, agent),
+  private readonly runs = new NoTurnRuns((workspace, error) => {
+    if (!this.closed && this.workspace === workspace)
+      this.notice(errorMessage(error), { save: false, warning: true });
   });
+  private independentSettlementDue = false;
   private stoppedStart?: number;
   /** a no-turn run's save, set before it takes the phase and cleared once it settles, so a waiting memory request can tell its admission from other work. */
   private runSave?: { operation: number; halts: number };
-  /** the native start count when a no-turn run's save last began, so a waiting memory request can tell the latest run ended without reaching its save. */
+  /** the native run whose notes reached accepted memory, which can release an editor wait. */
   private savedStart = 0;
   private reservationStart: number | false = false;
   private closed = false;
-  /** a model change accepted during a turn can outlive it. */
   private changingModel?: Promise<void>;
   private modelRefresh?: { cancelled: boolean };
   private readonly catalog: ModelCatalog;
@@ -197,7 +178,8 @@ export class Coordinator {
     cancelled: this.stopped,
     closed: () => this.closed,
     save: () => this.save(),
-    publish: (update: Partial<Snapshot>) => this.publish(update),
+    publish: (update: Partial<Snapshot>, independentEnd?: boolean) =>
+      this.publish(update, independentEnd),
     notice: this.notice,
     persist: (operation: Promise<void>) => this.persist(operation),
   };
@@ -215,14 +197,21 @@ export class Coordinator {
         ...options,
         continuation: this.runtimes.continuing,
       }),
-    connect: (choice, ready = () => true, pendingMemory) =>
-      this.link.connect(choice?.agent, undefined, choice, ready, pendingMemory),
+    connect: (choice, ready = () => true, afterDisconnect) =>
+      this.link.connect(
+        choice?.agent,
+        undefined,
+        choice,
+        ready,
+        afterDisconnect,
+      ),
     disconnect: (quiesced) =>
       this.link.disconnect({ keepQuestions: true, quiesced }),
+    settleMemory: () =>
+      this.link.settlement.exclusive(() => this.settleNotes(false)),
     operate: (operation) => this.operate('switching', operation),
     failed: (failed) => this.fail(failed),
     halted: this.halted,
-    resumeSelection: (selection) => this.selectModel(selection),
     changeModel: (selection, apply) => this.link.changeModel(selection, apply),
     prepareBackground: () => this.operate('switching', async () => {}),
     changed: () => this.delivery.drainAfter(),
@@ -243,14 +232,14 @@ export class Coordinator {
       draining: this.delivery.drained,
       session: this.link.session,
     }),
-    idle: async () => {
-      let success = false;
+    idle: async (canDispatch) => {
+      let result: Awaited<ReturnType<TurnRunner['compact']>> | undefined;
 
       await this.operate('compacting', async () => {
-        success = (await this.turns.compact()).status === 'completed';
+        result = await this.turns.compact(undefined, { canDispatch });
       });
 
-      return success;
+      return result?.status === 'completed';
     },
     changed: () => {
       this.publish({});
@@ -338,7 +327,9 @@ export class Coordinator {
         runEnded: (run) => this.runEnded(run),
         stopAsked: () => this.stoppedStart === this.nativeStarts,
         turnOpen: () => this.turns.turnOpen,
-        unlistedRunStarted: (conversation) => this.runs.forget(conversation),
+        unlistedRunStarted: () => this.runs.clear(),
+        settleNotes: (beside, deterministic) =>
+          this.settleNotes(beside, deterministic),
         subscribe: this.subscribe,
         output: this.output,
         retain: (id, context) => this.turns.retain(id, context),
@@ -449,7 +440,7 @@ export class Coordinator {
     }
   }
   private async load(directory: string, options: Launch): Promise<void> {
-    const { moved, target, report } = await prepareLaunch(
+    const { moved, target, report, archives } = await prepareLaunch(
       this.store,
       this.memory,
       this.agents,
@@ -479,27 +470,25 @@ export class Coordinator {
         );
     }
 
-    // a failed connect leaves the conversation open, as a failed send does
-    const failure = await failureOf(this.link.open(scope));
+    const adopting = adoptionOnOpen(
+      this.workspace!,
+      scope,
+      this.current().cwd,
+      this.store.root,
+      (text) => this.notice(text, { save: false }),
+    );
+
+    const failure = await failureOf(this.link.open(scope, adopting.before));
 
     if (this.link.shutdownError) throw this.link.shutdownError;
 
     if (moved) this.notice(moved, { save: false });
 
-    const adoption = await failureOf(
-      adoptMoved(
-        this.workspace!,
-        scope,
-        this.current().cwd,
-        this.store.root,
-      ).then((notice) => notice && this.notice(notice, { save: false })),
-    );
+    for (const source of archives)
+      await this.showMemoryArchives(source, this.store);
 
-    // a scope directory that can't be created can fail both, so its message shows once
-    await this.settle(
-      [...new Set([report, failure, adoption].filter(Boolean))].join('\n\n') ||
-        undefined,
-    );
+    const errors = [report, failure, adopting.failure].filter(Boolean);
+    await this.settle([...new Set(errors)].join('\n\n') || undefined);
   }
 
   /** claims the target first, so a failed claim leaves the current conversation untouched. a created target's id is new, so it has no memory branch to repair. */
@@ -530,7 +519,11 @@ export class Coordinator {
         await this.repair.captureOpening(files.record);
         items = await files.items();
 
-        if ('id' in target) await workspace.repairWorktree();
+        if ('id' in target)
+          await workspace.repairWorktree({
+            activity: files.record.activity?.id,
+            notesRun: files.record.notesRun?.id,
+          });
 
         await this.familiarLaunches?.close(stopDeadline());
         this.delivery.dropReviewRequest('the conversation changed');
@@ -545,6 +538,9 @@ export class Coordinator {
 
         throw error;
       }
+
+      const source = this.workspace;
+      this.independentSettlementDue = false;
 
       if (this.record)
         await this.coordination
@@ -581,6 +577,8 @@ export class Coordinator {
         completedRun: undefined,
       });
 
+      if (source) await this.showMemoryArchives(source, this.store);
+
       if (failure !== undefined) this.report(failure);
 
       const scope = await this.memory.scopePaths(this.record.cwd);
@@ -593,14 +591,8 @@ export class Coordinator {
     }
   }
 
-  send = (prompt: string, options: { composer?: boolean } = {}) => {
-    const { phase, queue } = this.snapshot;
-
-    if (phase === 'cleaning' && !queue.length && prompt.trim())
-      this.turnFailed = false;
-
-    return this.delivery.send(prompt, options);
-  };
+  send = (prompt: string, options?: { composer?: boolean }) =>
+    this.delivery.send(prompt, options);
 
   get composer() {
     return this.delivery.composer;
@@ -687,7 +679,6 @@ export class Coordinator {
     });
   }
 
-  /** pending admissions still belong to this conversation and can block a switch or clear. */
   private async refuseQueued(): Promise<void> {
     await this.delivery.admitted;
 
@@ -731,7 +722,6 @@ export class Coordinator {
     }
   }
 
-  /** an omitted effort keeps the one in force, except on a model that lists none. */
   async selectModel(selection: ModelSelection): Promise<void> {
     if (
       this.changingModel ||
@@ -812,10 +802,10 @@ export class Coordinator {
     }
   }
 
-  /** only a choice made during a stop or without a task can wake to interrupt at native idle. */
+  /** a native save can hold the phase until an idle choice can interrupt a familiar. */
   private released(pending?: ModelSelection, work?: RouteWake) {
     const { operations: ops, stops, pendingStops } = this;
-    const idleWait = pendingStops.size > 0 || !this.task;
+    const idleWait = pendingStops.size > 0 || !this.task || !!this.runSave;
 
     const idle = () =>
       idleWait && this.snapshot.phase === 'idle' && !!work?.wake();
@@ -829,11 +819,6 @@ export class Coordinator {
       () => this.operations === ops && this.stops === stops && !this.halted(),
       work,
     );
-  }
-
-  /** a switch memory recovery holds without publishing `pendingModel`, which Escape still cancels. */
-  get switchAwaitingRecovery(): boolean {
-    return this.runtimes.awaitingRecovery || this.runtimes.reviewSwitchPending;
   }
 
   interrupt(options: AgentStopOptions = {}): Promise<void> {
@@ -943,24 +928,6 @@ export class Coordinator {
     if (response.decision === 'cancel' && !replayed) await this.interrupt();
   }
 
-  async recoverMemory(decision: 'accept' | 'discard' | 'keep'): Promise<void> {
-    const { recovery } = this.snapshot;
-
-    const apply = async () => {
-      await recoverMemory(this.workspace!, this.current(), recovery!, decision);
-      await this.save();
-    };
-
-    const run = () => this.link.settlement.exclusive(apply);
-
-    const resumed = await this.runtimes.recovered(
-      this.operate('editing', run, 'recovery'),
-    );
-
-    if (resumed) await this.delivery.foreground.runPhases(resumed);
-    else await this.delivery.foreground.resumeParked();
-  }
-
   async memoryView() {
     return memoryView(this.memory, this.workspace!, this.current().cwd);
   }
@@ -980,15 +947,14 @@ export class Coordinator {
         cwd: this.workspace!.root,
       });
 
-      await this.beginActivity('memory-edit', scope);
+      const { ownsWrites } = await this.beginActivity('memory-edit', scope);
       const { signal } = this.operationStop;
       const { workspace, editFile } = this;
-      const saved = await editNote(workspace!, note, editFile, signal);
 
-      if (!saved) return;
-
-      delete this.current().activity;
-      await this.save();
+      if (await editNote(workspace!, note, editFile, signal, ownsWrites)) {
+        delete this.current().activity;
+        await this.save();
+      }
     });
   }
 
@@ -1058,18 +1024,17 @@ export class Coordinator {
         { cwd: this.workspace!.root },
       );
 
-      await this.beginActivity('memory-edit');
+      const { ownsWrites } = await this.beginActivity('memory-edit');
+      const { signal } = this.operationStop;
+      const accept = () => !signal.aborted && ownsWrites();
 
-      // a stop can reach a restore admitted after its pending row last rendered
-      if (this.stopped()) return;
-
-      await this.workspace!.restore(path, revision);
-      delete this.current().activity;
-      await this.save();
+      if (await this.workspace!.restore(path, revision, accept)) {
+        delete this.current().activity;
+        await this.save();
+      }
     });
   }
 
-  /** a refusal posts a transient notice, so queued prompts stay runnable. */
   report(error: unknown): void {
     if (this.snapshot.phase === 'error') return;
 
@@ -1098,7 +1063,6 @@ export class Coordinator {
     this.cleanupStops.close(stop);
     this.coordination?.attach(undefined);
     const quiescing = this.coordination?.quiesce();
-    // interrupt() reads the phase before `closing` replaces it
     const interrupting = this.interrupt(stop);
     this.publish({ phase: 'closing' });
     let failure: unknown;
@@ -1175,7 +1139,19 @@ export class Coordinator {
 
     const run = await this.link.beginActivity(
       kind,
-      () => startActivity(this.workspace!, record, kind, this.store.root, read),
+      async () => {
+        const settle = () => this.settleNotes(false, kind === 'memory-edit');
+        await settle();
+
+        return startActivity(
+          this.workspace!,
+          record,
+          kind,
+          this.store.root,
+          read,
+          settle,
+        );
+      },
       () => this.stopped() || this.halted(),
     );
 
@@ -1204,46 +1180,63 @@ export class Coordinator {
     return this.record;
   }
 
+  private readonly showMemoryArchives = memoryArchiveNotices(
+    (text) => this.notice(text, { save: false }),
+    () => this.closed,
+  );
+
+  private async settleNotes(beside: boolean, deterministic = false) {
+    const workspace = this.workspace!;
+    const record = this.current();
+    await this.files!.flush();
+
+    if (!beside) this.independentSettlementDue = false;
+
+    const saved =
+      !beside &&
+      (await this.runs.save(record, workspace, (error) => this.report(error)));
+
+    const archived = await settleMemory(
+      workspace,
+      beside,
+      deterministic,
+      record,
+      this.link.sessionScope,
+    );
+
+    await this.save();
+
+    if (typeof saved === 'number' && !archived) this.savedStart = saved;
+
+    if (!this.opening && !beside) await this.showMemoryArchives(workspace);
+  }
+
   private async settle(report?: string, run?: number, editing = false) {
     if (this.closed || this.link.shutdownError) return;
 
     if (this.snapshot.sourceReserved) return this.publish({ phase: 'idle' });
 
-    const conversation = this.current();
-    const { notesRun } = conversation;
-    await this.files!.flush();
+    await this.link.settlement.run(async (beside) => {
+      await this.settleNotes(beside, editing).catch((error: unknown) => {
+        if (!(error instanceof MemoryPublicationError)) throw error;
 
-    await this.link.settlement.run(async (beside, overlapped) => {
-      const result = await settleMemory(this.workspace!, beside, editing);
-      const { recovery, failure } = result;
-      conversation.pendingNotes = recovery?.kind === 'pending' || undefined;
-
-      if (recovery?.kind !== 'pending' || overlapped) {
-        delete conversation.activity;
-
-        // a run that ended during this settlement keeps its record for the next one
-        if (conversation.notesRun === notesRun) delete conversation.notesRun;
-      }
-
-      await this.save();
-      const error = [report, failure].filter(Boolean).join('\n\n');
+        this.report(error);
+      });
 
       this.publish({
-        phase: this.closed ? 'closing' : recovery ? 'recovery' : 'idle',
-        recovery,
-        // the run settlement ran beside can still be waiting on its requests
+        phase: this.closed ? 'closing' : 'idle',
         ...(run === undefined &&
           !beside && {
             requests: this.snapshot.requests.filter(
               (request) => request.replyAsPrompt || request.survivesTurn,
             ),
           }),
-        ...(error ? { error } : {}),
+        ...(report ? { error: report } : {}),
       });
     });
   }
 
-  /** admits a memory edit or restore after a native run the agent started on its own and its notes' save, so those notes commit as the agent's; a stop, close, halt, model choice, compaction, other operation, a save that fails or ends in recovery, or a run that ends without reaching its save, even one that wrote nothing, cancel it instead. */
+  /** waits for the independent run's successful save before admitting the edit as a new writer. */
   private async afterOwnRun(
     pending: NonNullable<Snapshot['pendingMemory']>,
     operation: () => Promise<void>,
@@ -1253,7 +1246,6 @@ export class Coordinator {
     if (this.snapshot.pendingMemory)
       throw new Refusal('Another memory edit or restore is already waiting');
 
-    // a save still owns its settlement's idle publish; closing, recovery or a restart-required error takes the phase, so none waits
     const saving =
       !!this.runSave &&
       (this.snapshot.phase === 'running' || this.snapshot.phase === 'idle');
@@ -1324,7 +1316,6 @@ export class Coordinator {
   private async operate(
     activity: Phase | Pick<Snapshot, 'phase' | 'cleaningTitle'>,
     operation: () => Promise<unknown>,
-    expected: 'idle' | 'recovery' = 'idle',
     run?: number,
   ): Promise<void> {
     const { phase, cleaningTitle } =
@@ -1332,10 +1323,7 @@ export class Coordinator {
 
     if (phase !== 'switching') this.requireFreeSource();
 
-    if (this.snapshot.phase !== expected) {
-      if (this.snapshot.phase === 'recovery')
-        throw new Error('Resolve pending memory before running another task');
-
+    if (this.snapshot.phase !== 'idle') {
       if (this.snapshot.phase === 'error' && this.snapshot.error)
         throw new Error(this.snapshot.error);
 
@@ -1353,9 +1341,16 @@ export class Coordinator {
     this.operations++;
     this.compaction.beginActivity();
 
-    if (expected === 'idle' && phase !== 'cleaning') this.turnFailed = false;
+    if (phase === 'compacting' && this.halted())
+      this.delivery.preserveFailedQueue();
 
-    this.publish({ phase, cleaningTitle, error: undefined });
+    if (phase !== 'cleaning' && run === undefined) this.turnFailed = false;
+
+    this.publish({
+      phase,
+      cleaningTitle,
+      ...(run === undefined && { error: undefined }),
+    });
 
     this.task = (async () => {
       let failure: unknown;
@@ -1382,33 +1377,40 @@ export class Coordinator {
       await this.task;
     } finally {
       this.task = undefined;
+      this.settleIndependentRun();
+
+      if (run !== undefined) this.delivery.replayDeferred(!!this.runSave);
+
       this.delivery.drainAfter();
     }
   }
 
-  /** commits a no-turn run's notes as a completed turn's when it succeeded with nothing else holding the conversation; otherwise recovery keeps them. an unfinished one drops a waiting /review request, as a failed turn does. */
   private runEnded(outcome: 'completed' | 'unfinished'): void {
+    const maySave =
+      !this.stopped() &&
+      this.stoppedStart !== this.nativeStarts &&
+      !this.pendingStops.size &&
+      !this.pauses.held &&
+      this.runtimes.acceptMemory(this.current().agent);
+
+    this.runs.ended(maySave ? outcome : 'unfinished', this.delivery.haltCount);
     this.delivery.nativeRunEnded(this.nativeStarts, outcome);
-    const run = this.runs.ended();
+  }
 
-    if (!run || this.closed) return;
-
-    const held = saveHold({
-      outcome,
-      stopped:
-        this.stoppedStart === this.nativeStarts || !!this.pendingStops.size,
-      halted: this.halted(),
-      paused: this.pauses.held,
-      compacting: this.compaction.pending,
-      switching: this.runtimes.backgroundPending,
-      snapshot: this.snapshot,
-    });
-
-    if (held) return this.runs.held(run, held);
-
-    const agent = this.current().agent;
-    const id = this.current().notesRun?.id ?? randomUUID();
-    const starts = this.nativeStarts;
+  private settleIndependentRun(): void {
+    if (
+      !this.independentSettlementDue ||
+      this.closed ||
+      this.task ||
+      this.snapshot.phase !== 'idle' ||
+      this.snapshot.nativeRunning ||
+      this.snapshot.sourceReserved ||
+      this.snapshot.pendingModel ||
+      this.compaction.pending ||
+      !this.workspace ||
+      !this.record
+    )
+      return;
 
     const save = {
       operation: this.operations + 1,
@@ -1416,53 +1418,24 @@ export class Coordinator {
     };
 
     this.runSave = save;
-    this.savedStart = starts;
 
-    // operate reports a failure itself, or enters the restart-required error
-    void this.operate(
-      'running',
-      async () => {
-        // a dirty start leaves the notes to this operation's settlement, which enters recovery
-        if (!(await run.clean)) return this.runs.dirtyStart(run);
-
-        await this.files!.flush();
-        let refused: string | undefined;
-
-        await commitNotes(this.workspace!, this.current(), agent, id, () => {
-          refused ??= this.stopped()
-            ? 'a stop was asked as they saved'
-            : !this.runtimes.acceptMemory(agent)
-              ? 'a usage-limit switch is pending'
-              : this.nativeStarts !== starts
-                ? 'another run started as they saved'
-                : undefined;
-
-          return !refused;
-        });
-
-        if (refused) await this.runs.refused(run, refused);
-      },
-      'idle',
-      starts,
-    )
+    void this.operate('running', async () => {}, this.nativeStarts)
       .catch(() => {})
       .finally(() => {
         if (this.runSave !== save) return;
 
         this.runSave = undefined;
-        // wakes a memory request waiting for this save
         this.publish({});
       });
   }
 
-  private publish(update: Partial<Snapshot>): void {
+  private publish(update: Partial<Snapshot>, independentEnd = false): void {
     const started =
       update.nativeRunning === true && !this.snapshot.nativeRunning;
 
     this.runtimes.observe(update);
     const next = updatedSnapshot(this.snapshot, update);
 
-    // a report halts like a failed turn, so a prompt held before it waits for the user
     if (update.error) this.delivery.haltRaised(true);
 
     this.snapshot = this.delivery.queueSnapshot(next);
@@ -1478,17 +1451,45 @@ export class Coordinator {
 
     if (started) {
       this.nativeStarts++;
-      this.runs.started();
+      this.runs.clear();
+
+      if (
+        this.record &&
+        this.workspace &&
+        (!this.task || (next.answering && !this.link.settlement.active)) &&
+        this.link.independentNativeRun &&
+        !this.turns.turnOpen &&
+        !this.halted() &&
+        !this.pauses.held
+      ) {
+        const agent = this.record.agent;
+        const owns = this.link.memoryOwner(true);
+
+        this.runs.started(
+          this.record,
+          this.workspace,
+          this.delivery.haltCount,
+          () =>
+            owns() &&
+            this.stoppedStart !== this.nativeStarts &&
+            !this.pauses.held &&
+            this.runtimes.acceptMemory(agent),
+          this.nativeStarts,
+        );
+      }
     }
 
+    if (independentEnd) this.independentSettlementDue = true;
+
+    this.settleIndependentRun();
+
     if ('nativeRunning' in update && !update.nativeRunning) {
-      // takes a run that ended without reporting, such as on process exit, so the next one starts fresh; it didn't finish
-      this.runs.ended();
+      this.runs.ended('unfinished', this.delivery.haltCount);
       this.delivery.nativeRunEnded(this.nativeStarts);
       this.pauses.confirm();
 
       if (this.runtimes.backgroundPending) this.delivery.drainAfter();
-      else this.delivery.replayDeferred();
+      else this.delivery.replayDeferred(!!this.runSave);
     }
 
     if ((update.usage || update.accounts) && this.snapshot.waitingForUsage)

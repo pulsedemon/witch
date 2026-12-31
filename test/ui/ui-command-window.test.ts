@@ -356,8 +356,8 @@ test('shrinking preserves editing, the reading anchor and Ctrl+C interrupt', asy
   }
 });
 
-test('small approval and recovery views keep visible decisions and preserved scroll', async () => {
-  const { app, coordinator, calls } = fake({
+test('a small approval view keeps its selected decision and scroll position', async () => {
+  const { app, calls } = fake({
     requests: [
       {
         ...approval,
@@ -408,31 +408,6 @@ test('small approval and recovery views keep visible decisions and preserved scr
     assert.deepEqual(calls.splice(0), [
       ['respond', 'r1', { decision: 'decline' }],
     ]);
-
-    await resize(ui, 100, 40);
-
-    coordinator.publish({
-      requests: [],
-      phase: 'recovery',
-      recovery: {
-        kind: 'pending',
-        identity: 'shown',
-        paths: [],
-        diff: '',
-        root: '/work',
-      },
-    });
-
-    await until('ready recovery', () =>
-      ui.text().includes('Unfinished memory changes'),
-    );
-
-    await requestReady();
-    await resize(ui, 30, 23);
-    await until('small recovery', () => ui.text().includes('a ACCEPT'));
-    ui.stdin.write('a');
-    await until('accepted recovery', () => calls.length === 1);
-    assert.deepEqual(calls, [['recoverMemory', 'accept']]);
   } finally {
     ui.unmount();
   }

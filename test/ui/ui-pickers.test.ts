@@ -3,7 +3,7 @@ import { test } from 'vitest';
 import { createElement } from 'react';
 import type { JobWatch } from '../../src/core/jobs/jobs.js';
 import { App } from '../../src/ui/App.js';
-import { unitFixture as coordinatorFixture } from '../fixtures/coordinator.js';
+import { fixture as coordinatorFixture } from '../fixtures/coordinator.js';
 import {
   show,
   forgedLink,
@@ -1398,7 +1398,7 @@ test.each([
   },
 );
 
-test('recovery owns clipboard selection while an MCP request is pending', async () => {
+test('an archive notice leaves clipboard selection with the pending MCP request', async () => {
   const request = {
     id: 'mcp',
     kind: 'elicitation' as const,
@@ -1429,21 +1429,18 @@ test('recovery owns clipboard selection while an MCP request is pending', async 
     );
 
     coordinator.publish({
-      phase: 'recovery',
-      recovery: {
-        kind: 'pending',
-        identity: 'shown',
-        root: '/work',
-        paths: [],
-        diff: '+memory recovery line',
-      },
+      items: [
+        {
+          id: 'archive-notice',
+          cwd: '/project',
+          kind: 'notice',
+          text: 'Memory archive first/archive-id kept locally. Using accepted memory.',
+        },
+      ],
     });
 
-    await copy('+memory recovery line');
-    assert.ok(!ui.text().includes(request.detail));
-    coordinator.publish({ phase: 'idle', recovery: undefined });
     await copy(request.detail);
-    assert.deepEqual(copied, ['+memory recovery line', 'MCP payload value']);
+    assert.deepEqual(copied, ['MCP payload value']);
     assert.deepEqual(calls, []);
   } finally {
     ui.unmount();

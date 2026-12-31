@@ -80,6 +80,7 @@ async function open(
 
 async function send(prompt: string, expected?: string): Promise<string> {
   const before = coordinator.snapshot.items.length;
+  const completed = coordinator.snapshot.completedTurn;
 
   const timeout = setTimeout(() => {
     void coordinator.interrupt();
@@ -101,6 +102,13 @@ async function send(prompt: string, expected?: string): Promise<string> {
     );
 
     const items = coordinator.snapshot.items.slice(before);
+    // a failed or interrupted native turn can still publish idle, so the turn's own completion decides
+    const { completedTurn } = coordinator.snapshot;
+
+    assert.ok(
+      completedTurn !== undefined && completedTurn !== completed,
+      `The turn did not complete: ${items.map((item) => item.text).join('\n')}`,
+    );
 
     const text = items
       .filter((item) => item.kind === 'assistant')
@@ -149,11 +157,15 @@ async function duringTool(
     !done &&
     !coordinator.snapshot.items
       .slice(before)
-      .some(({ kind }) => kind === 'tool')
+      .some((item) => item.kind === 'tool' && item.done !== true)
   )
     await delay(100);
 
-  if (done) await running;
+  if (done) {
+    await running;
+
+    throw new Error('The turn ended before the foreground tool was observed');
+  }
 
   await during();
   await running;
@@ -216,14 +228,21 @@ async function steerSpell(): Promise<void> {
 async function steerBuiltin(): Promise<void> {
   const items = await duringTool(async () => {
     await coordinator.send('/context');
+    // a prompt sent after the turn ended would run as its own turn
+    assert.equal(coordinator.snapshot.phase, 'running');
     assert.deepEqual(coordinator.snapshot.queue, []);
   });
 
+  // the output belongs to the turn that ran the tool, so it follows that tool's row
+  const tool = items.findIndex(({ kind }) => kind === 'tool');
+
   assert.ok(
-    items.some(
-      ({ kind, text }) =>
-        kind === 'assistant' && text.includes('Context Usage'),
-    ),
+    items
+      .slice(tool + 1)
+      .some(
+        ({ kind, text }) =>
+          kind === 'assistant' && text.includes('Context Usage'),
+      ),
     items.map((item) => item.text).join('\n'),
   );
 }
@@ -259,7 +278,12 @@ try {
     'saved',
   );
 
-  assert.equal(coordinator.snapshot.recovery, undefined);
+  assert.ok(
+    !coordinator.snapshot.items.some(({ text }) =>
+      text?.startsWith('Memory archive '),
+    ),
+  );
+
   await coordinator.newConversation('claude');
   // the context goes ahead of a built-in that opens a conversation, which the next turn then relies on
   await send('/context', 'Context Usage');
@@ -388,7 +412,12 @@ try {
   assert.ok(coordinator.snapshot.completedTurn);
   assert.equal(coordinator.snapshot.conversation!.handoff, undefined);
   assert.equal(coordinator.snapshot.conversation!.sessions.codex!.id, sourceId);
-  assert.equal(coordinator.snapshot.recovery, undefined);
+
+  assert.ok(
+    !coordinator.snapshot.items.some(({ text }) =>
+      text?.startsWith('Memory archive '),
+    ),
+  );
 
   console.log(
     'PASS: native instructions, steering, steered paths, spells and built-ins, a built-in first turn, fresh memory both ways, project isolation, prompted coding handoff, return-to-agent and restart.',

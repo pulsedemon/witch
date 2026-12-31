@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
 import type { AgentSession } from '../../src/agents/types.js';
-import { handoff, type PreparedSummary } from '../../src/core/handoff.js';
+import { handoff, HandoffReplies } from '../../src/core/handoff.js';
 import type { Memory } from '../../src/memory/memory.js';
 import { initialSnapshot, type Snapshot } from '../../src/core/snapshot.js';
 import type { DisplayItem } from '../../src/core/state.js';
@@ -22,11 +22,12 @@ function lateHost(
   connect: (
     rows: DisplayItem[],
     conversation: ReturnType<typeof record>,
-    prepared: () => PreparedSummary,
-  ) => AgentSession | undefined,
+  ) => AgentSession | undefined | Promise<AgentSession | undefined>,
+  seed: DisplayItem[] = [],
 ) {
   const rows: DisplayItem[] = [
     { id: 'u1', kind: 'user', text: 'migrate the store', cwd: '/w' },
+    ...seed,
   ];
 
   const conversation = record('c', '/w', 'claude');
@@ -47,11 +48,7 @@ function lateHost(
         text: 'Pending staging check.',
       });
     },
-    connect: (
-      _selection: unknown,
-      _ready: unknown,
-      prepared: () => PreparedSummary,
-    ) => Promise.resolve(connect(rows, conversation, prepared)),
+    connect: () => Promise.resolve(connect(rows, conversation)),
     select: () =>
       Promise.resolve({ id: 'codex-session', model: 'm', hasHistory: false }),
     disconnect: () => Promise.resolve(),
@@ -80,36 +77,48 @@ test('a run the source completes while connect waits reaches the destination con
 });
 
 test('a row the source finishes in place counts as late work', async () => {
-  const { host, conversation } = lateHost((rows) => {
-    rows.push({ ...assistant('tool', 'running'), kind: 'tool', done: false });
-    const row = rows.at(-1)!;
-    rows[rows.length - 1] = { ...row, text: 'finished', done: true };
+  const running: DisplayItem = {
+    ...assistant('tool', 'running'),
+    kind: 'tool',
+    done: false,
+  };
 
-    return {} as AgentSession;
-  });
+  const { host, conversation } = lateHost(
+    (rows) => {
+      rows[rows.findIndex(({ id }) => id === 'tool')] = {
+        ...running,
+        text: 'finished',
+        done: true,
+      };
+
+      return {} as AgentSession;
+    },
+    [running],
+  );
 
   await handoff(host, selection);
   assert.match(conversation.handoff!.summary!, /finished/);
 });
 
-test('a retry after memory recovery keeps the late run and the supplemental heading', async () => {
-  let captured: PreparedSummary | undefined;
+test('a source connection wait keeps one summary and appends the late run', async () => {
+  const entered = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
 
-  const { host, conversation } = lateHost((rows, _conversation, prepared) => {
-    rows.push(assistant('late', 'Ran the staging check.'));
-    captured = prepared();
+  const { host, conversation, rows } = lateHost(async (items) => {
+    entered.resolve();
+    await released.promise;
+    items.push(assistant('late', 'Ran the staging check.'));
 
-    return undefined;
+    return {} as AgentSession;
   });
 
-  await handoff(host, selection);
-  assert.equal(captured?.fallback, true);
-  assert.equal(captured?.supplemental, true);
-  host.connect = () => Promise.resolve({} as AgentSession);
-  await handoff(host, selection, { prepared: captured });
+  const moving = handoff(host, selection);
+  await entered.promise;
+  released.resolve();
+  await moving;
+  assert.equal(rows.filter(({ id }) => id === 'summary').length, 1);
   const summary = conversation.handoff!.summary!;
   assert.match(summary, /Witch appended the conversation transcript/);
-  assert.doesNotMatch(summary, /could not summarize/);
   assert.match(summary, /claude: Ran the staging check\./);
 });
 
@@ -135,6 +144,7 @@ test('a phase handoff keeps its whole task, the late reply and text added at dis
   await handoff(host, selection, {
     phase: 'plan' as never,
     origin: 'u1',
+    balancing: new HandoffReplies([], conversation),
   });
 
   const summary = conversation.handoff!.summary!;

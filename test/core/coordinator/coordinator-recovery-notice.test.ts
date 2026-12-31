@@ -1,52 +1,94 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
-import { join, relative } from 'node:path';
+import { readFile, writeFile } from 'node:fs/promises';
+import { basename, dirname, join, relative } from 'node:path';
 import { test } from 'vitest';
 import { result, state } from '../../fixtures/claude-background.js';
-import { publishOutside } from '../../fixtures/coordinator-memory.js';
-import { idleClaude } from '../../fixtures/idle-claude.js';
+import {
+  onlyMemoryArchive,
+  publishOutside,
+} from '../../fixtures/coordinator-memory.js';
+import { failed, idleClaude } from '../../fixtures/idle-claude.js';
 
-test('a self-started run whose save conflicts with another conversation tells the agent at its next tool call and at its --review request', async (context) => {
+test('an archived conflict keeps its original save and leaves the next tool call and review admission available', async (context) => {
   const f = await idleClaude(context);
   const note = join(f.notes, 'brew.md');
+  const path = relative(f.workspace.root, note);
   await f.run();
   await writeFile(note, 'mine\n');
-  await publishOutside(f, { [relative(f.workspace.root, note)]: 'theirs\n' });
+  await publishOutside(f, { [path]: 'theirs\n' });
+  const accepted = await f.published();
   await f.emit(result('Saved.'), state('idle'));
+  await f.quiet();
+  const id = f.coordinator.snapshot.conversation!.id;
 
-  await f.eventually(
-    'recovery',
-    () => f.coordinator.snapshot.phase === 'recovery',
+  const notices = () =>
+    f.coordinator.snapshot.items.flatMap(({ kind, text }) =>
+      kind === 'notice' && text.startsWith('Memory archive ') ? [text] : [],
+    );
+
+  const kept = await onlyMemoryArchive(f.workspace);
+  const key = basename(dirname(kept));
+  const notice = `Memory archive ${id}/${key} kept locally. Using accepted memory.`;
+  assert.deepEqual(notices(), [notice]);
+  const archive = `refs/heads/witch-archive/${key}`;
+  assert.equal(await f.published(), accepted);
+  assert.equal(await readFile(note, 'utf8'), 'theirs\n');
+
+  assert.equal(
+    await f.memory.git(f.memory.root, ['show', `${archive}:${path}`]),
+    'mine\n',
   );
 
-  assert.equal(f.coordinator.snapshot.recovery?.kind, 'conflict');
-  const told = `Witch couldn't publish your memory notes: they conflict with another conversation's. Conflicting paths, as a JSON array: ${JSON.stringify([note])}. Your user settles this in Witch's memory recovery, and until then Witch runs no turn and takes no /review request in this conversation. Write no memory notes meanwhile, leave commits that need a /review unpushed without requesting one again, finish the work that needs neither, and say in your reply that memory recovery blocks the rest.`;
-  const call = { tool_name: 'Bash', tool_input: { command: 'pwd' } };
-  await f.emit(state('running'));
-
-  assert.deepEqual(await f.preToolUse(call), {
-    hookSpecificOutput: {
-      hookEventName: 'PreToolUse',
-      permissionDecision: 'deny',
-      permissionDecisionReason: `${told} Witch refused this call once to tell you. Repeat it if it still applies.`,
-    },
-  });
-
-  assert.deepEqual(await f.preToolUse(call), {});
-
-  assert.throws(() => f.coordinator['delivery'].requestReview('plan.md'), {
-    message: told,
-  });
-
-  await f.emit(result('Waiting.'), state('idle'));
-
-  await f.eventually(
-    'the run to end',
-    () => !f.coordinator.snapshot.nativeRunning,
+  assert.match(
+    await f.memory.git(f.memory.root, ['show', '-s', '--format=%B', archive]),
+    new RegExp(
+      `^chore\\(memory\\): save claude notes\\n\\nconversation: ${id}\\nturn: [0-9a-f-]{36}`,
+    ),
   );
 
-  await f.coordinator.recoverMemory('keep');
-  assert.equal(f.coordinator.snapshot.recovery, undefined);
   await f.run();
-  assert.deepEqual(await f.preToolUse(call), {});
+
+  assert.deepEqual(
+    await f.preToolUse({ tool_name: 'Bash', tool_input: { command: 'pwd' } }),
+    {},
+  );
+
+  await f.emit(result('Done.'), state('idle'));
+  await f.quiet();
+  assert.deepEqual(notices(), [notice]);
+  await f.run();
+  await f.coordinator['delivery'].requestReview('plan.md');
+  assert.equal(f.coordinator['fileReviews'].requested?.argument, 'plan.md');
+});
+
+test("a later successful run neither publishes the failed run's notes nor repeats its archive notice", async (context) => {
+  const f = await idleClaude(context);
+  const before = await f.published();
+
+  const notices = () =>
+    f.coordinator.snapshot.items.filter(
+      ({ kind, text }) =>
+        kind === 'notice' && text.startsWith('Memory archive '),
+    );
+
+  await f.run();
+  await writeFile(join(f.notes, 'brew.md'), 'written before a failure\n');
+  await f.emit(failed, state('idle'));
+  await f.quiet();
+  assert.equal(notices().length, 1);
+  await f.run();
+  await f.emit(result('Saved.'), state('idle'));
+  await f.quiet();
+  assert.equal(notices().length, 1);
+  assert.equal(await f.published(), before);
+  assert.equal((await f.workspace.status()).dirty, false);
+  const archive = await onlyMemoryArchive(f.workspace);
+
+  assert.equal(
+    await readFile(
+      join(archive, relative(f.workspace.root, f.notes), 'brew.md'),
+      'utf8',
+    ),
+    'written before a failure\n',
+  );
 });

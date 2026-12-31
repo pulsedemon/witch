@@ -28,6 +28,7 @@ import {
 import { countProbes } from '../../fixtures/probes.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import type { RegisterCleanup } from '../../fixtures/cleanup.js';
+import { quiescent } from '../../fixtures/coordinator.js';
 
 async function presenceFixture(cleanup: RegisterCleanup) {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
@@ -948,6 +949,7 @@ test('task counts, pentacle and release follow running work', async (t) => {
   emit({ type: 'running', running: true });
   await assert.rejects(a.coordinator.releaseTask(), /Wait for idle/);
   emit({ type: 'running', running: false });
+  await until('native settlement', () => quiescent(a.coordinator));
   await a.coordinator.releaseTask();
   assert.deepEqual(await registry.claims(), []);
 });

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { PassThrough } from 'node:stream';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
@@ -6,14 +7,14 @@ import {
   interactiveTools,
   ownsCalls,
 } from '../../../src/agents/claude/review-hold.js';
+import { InputWrites } from '../../../src/agents/claude/initial-input.js';
 import { createTurn } from '../../../src/agents/claude/turn.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import type { TurnResult } from '../../../src/agents/types.js';
-import type { Workspace } from '../../../src/memory/workspace.js';
 import { ReviewTurns } from '../../../src/core/review/review-turns.js';
 import type { ReviewTurnsHost } from '../../../src/core/review/review-turns.js';
-import type { ConversationRecord } from '../../../src/core/state.js';
+import { createConversation } from '../../../src/core/state.js';
 import { TurnGate } from '../../fixtures/agent.js';
 import { git } from '../../fixtures/coordination.js';
 import { identity } from '../../fixtures/git.js';
@@ -95,6 +96,120 @@ test('a review requested during connection credits Codex before the conversation
     ['codex'],
   );
 });
+
+test.for(['setup', 'display', 'enqueue', 'write'] as const)(
+  'a newly listed spell during review prompt %s appears once after review',
+  async (stage, t) => {
+    const h = await harness(t);
+    const reviewers = held(h, t.signal);
+    const review = requestAndContinue(h);
+    await reviewers.running;
+    const { coordinator } = h;
+    const { session, options } = h.claude.sessions.at(-1)!;
+    const prompt = '/status';
+
+    const shown = () =>
+      coordinator.snapshot.items.filter(
+        (row) => row.kind === 'user' && row.text === prompt,
+      );
+
+    const list = () =>
+      options.onEvent({
+        type: 'skills',
+        skills: [{ name: 'status', description: 'Read status' }],
+      });
+
+    if (stage === 'setup')
+      vi.spyOn(session, 'contextUsage').mockImplementationOnce(async () => {
+        list();
+
+        return 0;
+      });
+
+    const checked = Promise.withResolvers<boolean>();
+    const queued = stage === 'enqueue' || stage === 'write';
+
+    if (queued) {
+      vi.spyOn(session, 'send').mockImplementationOnce(async (_, input) => {
+        const turn = createTurn();
+        let vetoed = false;
+
+        const writes = new InputWrites({
+          current: () => turn,
+          closed: () => false,
+          guard: (write) => write,
+          unsent: () => {
+            vetoed = true;
+          },
+          idle: () => {},
+        });
+
+        const stdin = new PassThrough();
+        writes.observe(stdin);
+        const admitted = input!.canDispatch!();
+        writes.initial(turn, 'prompt', input!);
+
+        if (stage === 'enqueue') list();
+
+        const ready = await writes.take('prompt');
+
+        if (stage === 'write') list();
+
+        if (ready !== false)
+          stdin.write(JSON.stringify({ type: 'user', uuid: 'prompt' }));
+
+        checked.resolve(
+          admitted &&
+            ready === (stage === 'write') &&
+            stdin.readableLength === 0 &&
+            vetoed,
+        );
+
+        return { status: 'interrupted', text: '', inputUnsent: true };
+      });
+    }
+
+    let displayed = false;
+
+    const off = coordinator.subscribe(() => {
+      if (!shown().length) return;
+
+      off();
+      displayed = true;
+
+      if (stage === 'display') list();
+    });
+
+    t.onTestFinished(off);
+    await coordinator.send(prompt);
+
+    if (queued && !(await checked.promise)) {
+      reviewers.release();
+      await review;
+      assert.fail('Claude did not veto the queued prompt before writing it');
+    }
+
+    await when(
+      coordinator,
+      () =>
+        coordinator.snapshot.skills.some(({ name }) => name === 'status') &&
+        coordinator.snapshot.queue[0] === prompt,
+    );
+
+    off();
+    const during = shown();
+    reviewers.release();
+    await review;
+    assert.equal(displayed, stage !== 'setup');
+    assert.deepEqual(during, []);
+    assert.equal(shown().length, 1);
+
+    assert.equal(
+      h.claude.inputs.filter((input) => input.skill?.name === 'status').length,
+      1,
+    );
+  },
+);
 
 test("a prompt sent while reviewers run is answered before the review's outcome, and the review settles", async (t) => {
   const h = await harness(t);
@@ -715,15 +830,16 @@ test("a prompt sent while a typed /review's reviewers run waits for it", async (
 /** a ReviewTurns over stand-ins, with the prompt turns it started; `settle` stands in for a turn's memory publication and `result` is what each turn returns. */
 function turns(
   host: Partial<ReviewTurnsHost> = {},
-  settle: () => Promise<unknown> = async () => ({}),
+  settle: (work: (beside: boolean) => Promise<boolean>) => Promise<unknown> = (
+    work,
+  ) => work(false),
   result: TurnResult = { status: 'completed', text: '' },
 ) {
   const state = { ready: true, ran: [] as string[], operations: 0 };
 
   const reviewTurns = new ReviewTurns(
     {
-      conversation: () => ({}) as ConversationRecord,
-      workspace: () => ({ isDirty: async () => false }) as Workspace,
+      conversation: () => createConversation(process.cwd(), 'claude'),
       cancelled: () => false,
       halted: () => false,
       snapshot: () => ({ phase: 'running' }),
@@ -740,7 +856,7 @@ function turns(
       ...host,
     },
     { run: async () => result },
-    { settlement: { run: settle } } as never,
+    { settlement: { run: settle }, settleNotes: async () => {} } as never,
     {
       ready: () => state.ready,
       run: async () => {
@@ -763,13 +879,13 @@ test("a stopped review's late reviewers neither open a prompt turn in the next r
   const first = Promise.withResolvers<string>();
   const second = Promise.withResolvers<string>();
   let late!: Promise<unknown>;
+  state.ready = false;
 
   await reviewTurns.operation(async () => {
     late = reviewTurns
       .reviewers({ run: () => first.promise } as never)
       .run({} as never);
 
-    state.ready = false;
     await tick();
   });
 
@@ -833,18 +949,7 @@ const unsettled: [string, string, ...Parameters<typeof turns>][] = [
     { halted: () => true },
     unpublished,
   ],
-  [
-    'notes its turn left unsaved',
-    unsaved,
-    { conversation: () => ({ activity: {} }) as ConversationRecord },
-    unpublished,
-  ],
-  [
-    'notes its publication left unsaved',
-    unsaved,
-    {},
-    async () => ({ recovery: { kind: 'pending' } }),
-  ],
+  ['notes its turn left unsaved', unsaved, {}, (work) => work(true)],
   [
     'a close, which also asks a stop',
     'Witch is closing',
@@ -853,7 +958,7 @@ const unsettled: [string, string, ...Parameters<typeof turns>][] = [
   ],
   [
     'settlement turned off with no error published',
-    'a failure or error is unresolved',
+    unsaved,
     {},
     async () => undefined,
   ],
@@ -907,14 +1012,12 @@ const reviewerWait = (reviewTurns: ReviewTurns) =>
       .run({} as never);
   });
 
-test('a completed prompt turn stops the review with what kept it from settling', async () => {
-  const { reviewTurns } = turns({}, async () => ({
-    recovery: { kind: 'conflict' },
-  }));
+test('a completed prompt turn stops the review if a live writer defers settlement', async () => {
+  const { reviewTurns } = turns({}, (work) => work(true));
 
   await assert.rejects(reviewerWait(reviewTurns), {
     message:
-      "a prompt sent during the review did not settle: memory notes conflict with another conversation's",
+      'a prompt sent during the review did not settle: memory notes were left unsaved',
   });
 });
 

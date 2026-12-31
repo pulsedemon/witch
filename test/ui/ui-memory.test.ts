@@ -9,7 +9,7 @@ import {
   unlink,
 } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test, vi } from 'vitest';
+import { test } from 'vitest';
 import { createElement } from 'react';
 import { render } from 'ink-testing-library';
 import stripAnsi from 'strip-ansi';
@@ -26,11 +26,9 @@ import {
   forgedLink,
   fake,
   approval,
-  CTRL_P,
+  commands,
   openCommand,
   composerReady,
-  draft,
-  ENTER,
   settle,
 } from '../fixtures/ui.js';
 import { eventually, until } from '../fixtures/within.js';
@@ -134,85 +132,6 @@ test('a deleted note remains discoverable and can be restored through its histor
   }
 });
 
-test('the conflict view resolves with k and d, ignores a and Option+K, and links notes into the worktree', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-  const { app, calls } = fake({
-    phase: 'recovery',
-    recovery: {
-      kind: 'conflict',
-      paths: ['global/one.md'],
-      diff: '+mine in global/one.md',
-      root: '/state/conversations/c/memory',
-    },
-  });
-
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
-
-  try {
-    await until('the conflict view', () =>
-      ui
-        .text()
-        .includes('k KEEP MINE (YOUR SIDE OF EACH CONFLICTING CHANGE WINS)'),
-    );
-
-    assert.match(ui.text(), /Commit that could not be published:/);
-    assert.match(ui.text(), /\+mine in global\/one\.md/);
-    assert.match(ui.text(), /Keep mine merges your current changes/);
-
-    assert.ok(
-      ui
-        .frame()
-        .includes('vscode://file/state/conversations/c/memory/global/one.md'),
-    );
-
-    assert.ok(!ui.frame().includes('memory.git'));
-    // past the 500 ms recovery guard, so the view, not the guard, ignores a and Option+K
-    vi.advanceTimersByTime(500);
-    await settle();
-
-    for (const key of ['a', '\u001b[107;3u', 'k', 'd']) ui.stdin.write(key);
-
-    // keys are handled in order, so both choices landing means nothing before them was taken
-    await until('both choices', () => calls.length >= 2);
-
-    assert.deepEqual(calls, [
-      ['recoverMemory', 'keep'],
-      ['recoverMemory', 'discard'],
-    ]);
-  } finally {
-    ui.unmount();
-  }
-});
-
-test('a conflicting note name carrying a link sequence shows as plain text', async () => {
-  const { app } = fake({
-    phase: 'recovery',
-    recovery: {
-      kind: 'conflict',
-      paths: ['global/one.md', `global/${forgedLink('..:1', 'forged')}.md`],
-      diff: '+mine in global/one.md',
-      root: '/state/conversations/c/memory',
-    },
-  });
-
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
-
-  try {
-    await until('the conflict view', () => ui.text().includes('global/forged'));
-
-    assert.ok(
-      ui
-        .frame()
-        .includes('vscode://file/state/conversations/c/memory/global/one.md'),
-    );
-
-    assert.ok(!ui.frame().includes('vscode://file/state/conversations/c:1'));
-  } finally {
-    ui.unmount();
-  }
-});
-
 test('an error naming a note drops a link forged in the name', async () => {
   const { app } = fake({
     error: `Memory notes must be regular files: global/${forgedLink('..:1', 'forged')}.md`,
@@ -223,198 +142,6 @@ test('an error naming a note drops a link forged in the name', async () => {
   try {
     await until('the error', () => ui.text().includes('regular files'));
     assert.ok(!ui.frame().includes('vscode://file/:1'));
-  } finally {
-    ui.unmount();
-  }
-});
-
-test('the pending view ignores k and letters typed with Ctrl, Option or Cmd', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-  const { app, calls } = fake({
-    phase: 'recovery',
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      paths: [],
-      diff: 'New file: x',
-      root: '/m',
-    },
-  });
-
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
-
-  try {
-    await until('the pending view', () =>
-      ui.text().includes('a ACCEPT | d DISCARD'),
-    );
-
-    vi.advanceTimersByTime(500);
-    await settle();
-
-    // Cmd+← as Ghostty sends it, Option+D and Cmd+D come between k and a
-    for (const key of ['k', '\u0001', '\u001b[100;3u', '\u001b[100;9u', 'a'])
-      ui.stdin.write(key);
-
-    await until('the accept', () => calls.length >= 1);
-    assert.deepEqual(calls, [['recoverMemory', 'accept']]);
-  } finally {
-    ui.unmount();
-  }
-});
-
-test('a recovery that appears while typing ignores keys for its first 500 ms', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  const { app, coordinator, calls } = fake({ phase: 'running' });
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
-
-  const discardOnce = async (count: number) => {
-    coordinator.publish({
-      phase: 'recovery',
-      recovery: {
-        kind: 'pending',
-        identity: 'shown',
-        paths: [],
-        diff: 'New file: x',
-        root: '/m',
-      },
-    });
-
-    // the app batches snapshots on a 40 ms timer, which starts the guard once it renders the view
-    vi.advanceTimersByTime(40);
-
-    await until('the pending view', () =>
-      ui.text().includes('a ACCEPT | d DISCARD'),
-    );
-
-    vi.advanceTimersByTime(499);
-    // a guard shorter than 500 ms would have lifted by this render
-    await settle();
-    ui.stdin.write('d');
-    await settle();
-    assert.equal(calls.length, count - 1);
-    vi.advanceTimersByTime(1);
-    await settle();
-    ui.stdin.write('d');
-    await until('the discard', () => calls.length === count);
-  };
-
-  try {
-    await composerReady(ui);
-    // past 500 ms from mount, so a guard counted from mount has already lifted
-    vi.advanceTimersByTime(700);
-    await discardOnce(1);
-    coordinator.publish({ phase: 'running' });
-    vi.advanceTimersByTime(40);
-    await until('the composer', () => !ui.text().includes('d DISCARD'));
-    await discardOnce(2);
-
-    assert.deepEqual(calls, [
-      ['recoverMemory', 'discard'],
-      ['recoverMemory', 'discard'],
-    ]);
-  } finally {
-    ui.unmount();
-  }
-});
-
-test('PageDown in the recovery view starts at the first row it hid', async () => {
-  const { app } = fake({
-    phase: 'recovery',
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      paths: [],
-      diff: Array.from({ length: 60 }, (_, n) => `+row ${n + 1}`).join('\n'),
-      root: '/m',
-    },
-  });
-
-  const ui = show(
-    createElement(App, { coordinator: app, onExit: () => {} }),
-    100,
-    24,
-  );
-
-  const shown = () =>
-    [...ui.text().matchAll(/row (\d+)/g)].map((match) => Number(match[1]));
-
-  try {
-    await until('the pending diff', () => shown()[0] === 1);
-    const rows = shown().length;
-    ui.stdin.write('\u001b[6~');
-    await until('the second page', () => shown()[0] !== 1);
-    assert.equal(shown()[0], rows + 1);
-  } finally {
-    ui.unmount();
-  }
-});
-
-test('entering a later recovery resets its page to the first row', async () => {
-  const recovery = (label: string) => ({
-    kind: 'pending' as const,
-    identity: 'shown',
-    paths: [],
-    diff: Array.from({ length: 60 }, (_, n) => `+${label} ${n + 1}`).join('\n'),
-    root: '/m',
-  });
-
-  const { app, coordinator } = fake({
-    phase: 'recovery',
-    recovery: recovery('old'),
-  });
-
-  const ui = show(
-    createElement(App, { coordinator: app, onExit: () => {} }),
-    100,
-    24,
-  );
-
-  const shown = (label: string) =>
-    [...ui.text().matchAll(new RegExp(`${label} (\\d+)`, 'g'))].map((match) =>
-      Number(match[1]),
-    );
-
-  try {
-    await until('the first recovery page', () => shown('old')[0] === 1);
-    ui.stdin.write('\u001b[6~');
-    await until('the scrolled recovery', () => (shown('old')[0] ?? 0) > 1);
-    coordinator.publish({ phase: 'idle', recovery: undefined });
-    await until('the composer', () => !ui.text().includes('d DISCARD'));
-    coordinator.publish({ phase: 'recovery', recovery: recovery('new') });
-
-    await until(
-      'the new recovery starts at row one',
-      () => shown('new')[0] === 1,
-    );
-
-    assert.equal(shown('new')[0], 1);
-  } finally {
-    ui.unmount();
-  }
-});
-
-test('an error shows in the recovery view', async () => {
-  const { app } = fake({
-    phase: 'recovery',
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      paths: [],
-      diff: 'New file: x',
-      root: '/m',
-    },
-    error: 'The publish failed for a reason.',
-  });
-
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
-
-  try {
-    await until('the error', () =>
-      ui.text().includes('The publish failed for a reason.'),
-    );
-
-    assert.ok(ui.text().includes('Unfinished memory changes'));
   } finally {
     ui.unmount();
   }
@@ -1070,214 +797,21 @@ test('a note file name carrying a link sequence shows as plain text in the picke
   }
 });
 
-test('Escape reaches the coordinator when recovery holds a model switch', async () => {
-  const { app, calls } = fake({
-    phase: 'recovery',
-    pendingModel: { agent: 'codex', id: 'codex-model' },
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      paths: [],
-      diff: 'change',
-      root: '/m',
-    },
-  });
-
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
-
-  try {
-    await until('recovery view', () =>
-      ui.text().includes('a ACCEPT | d DISCARD'),
-    );
-
-    ui.stdin.write('\u001b');
-
-    await until('interrupt', () =>
-      calls.some(([name]) => name === 'interrupt'),
-    );
-
-    assert.deepEqual(calls, [['interrupt']]);
-  } finally {
-    ui.unmount();
-  }
-});
-
-test('Escape in recovery cancels a switch held without a pending model, and the commands after it', async () => {
-  const { app, coordinator, calls } = fake({});
-  const stopped = Promise.withResolvers<boolean>();
-
-  Object.assign(coordinator, {
-    switchAwaitingRecovery: false,
-    review: (argument: string) => {
-      calls.push(['review', argument]);
-      Object.assign(coordinator, { switchAwaitingRecovery: true });
-
-      coordinator.publish({
-        phase: 'recovery',
-        recovery: {
-          kind: 'pending',
-          identity: 'shown',
-          paths: [],
-          diff: 'change',
-          root: '/m',
-        },
-      });
-
-      return stopped.promise;
-    },
-    interrupt: async () => {
-      calls.push(['interrupt']);
-      stopped.resolve(true);
-    },
-  });
-
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
-
-  try {
-    await composerReady(ui);
-    await draft(ui, '/review a.md /clear');
-    ui.stdin.write(ENTER);
-
-    await until('recovery view', () =>
-      ui.text().includes('a ACCEPT | d DISCARD'),
-    );
-
-    ui.stdin.write('\u001b');
-
-    await until('the canceled batch', () =>
-      calls.some(
-        ([name, text]) =>
-          name === 'notice' && String(text).startsWith('Commands canceled.'),
-      ),
-    );
-
-    assert.ok(calls.some(([name]) => name === 'interrupt'));
-    assert.ok(!calls.some(([name]) => name === 'clear'));
-  } finally {
-    ui.unmount();
-  }
-});
-
-test('a delayed plain repeat cannot discard a replacement preview', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-  const recovery = {
-    kind: 'pending' as const,
-    identity: 'shown',
-    paths: [],
-    diff: 'original',
-    root: '/m',
-  };
-
-  const { app, coordinator, calls } = fake({ phase: 'recovery', recovery });
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
-
-  try {
-    await until('original preview', () => ui.text().includes('original'));
-    vi.advanceTimersByTime(500);
-    ui.stdin.write('d');
-    await until('first discard', () => calls.length === 1);
-    coordinator.publish({ phase: 'editing' });
-
-    coordinator.publish({
-      phase: 'recovery',
-      recovery: { ...recovery, diff: 'replacement', discardOnly: true },
-    });
-
-    vi.advanceTimersByTime(40);
-    await until('new preview', () => ui.text().includes('ENTER ENABLE'));
-    vi.advanceTimersByTime(1000);
-    ui.stdin.write('d');
-    await settle();
-    assert.equal(calls.length, 1);
-    ui.stdin.write(ENTER);
-    await until('discard enabled', () => ui.text().includes('d DISCARD'));
-    assert.ok(!ui.text().includes('a ACCEPT'));
-    ui.stdin.write('a');
-    await settle();
-    ui.stdin.write('d');
-    await settle();
-
-    assert.deepEqual(calls, [
-      ['recoverMemory', 'discard'],
-      ['recoverMemory', 'discard'],
-    ]);
-  } finally {
-    ui.unmount();
-    vi.useRealTimers();
-  }
-});
-
-test('unchecked notes require a distinct confirmation before discard', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-  const { app, calls } = fake({
-    phase: 'recovery',
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      paths: [],
-      root: '/m',
-      diff: 'unreadable note',
-      discardOnly: true,
-      confirmDiscard: true,
-    },
-  });
-
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
-
-  try {
-    await until('preview', () => ui.text().includes('unreadable note'));
-    vi.advanceTimersByTime(500);
-    assert.ok(!ui.text().includes('a ACCEPT'));
-    ui.stdin.write('a');
-    await settle();
-    ui.stdin.write('d');
-
-    await until('confirmation', () =>
-      ui.text().includes('y DISCARD INCLUDING'),
-    );
-
-    ui.stdin.write('d');
-    await settle();
-    assert.deepEqual(calls, []);
-    ui.resize(18, 5);
-    await settle();
-    assert.match(ui.text(), /RESIZE/);
-    assert.doesNotMatch(ui.text(), /y DISCARD/);
-    ui.stdin.write('y');
-    await settle();
-    assert.deepEqual(calls, []);
-    ui.resize(100, 12);
-    await settle();
-    assert.match(ui.text(), /y DISCARD INCLUDING UNCHECKED FILES/);
-    ui.stdin.write('y');
-    await settle();
-    assert.deepEqual(calls, [['recoverMemory', 'discard']]);
-  } finally {
-    ui.unmount();
-    vi.useRealTimers();
-  }
-});
-
 for (const [decisions, decision] of [
   [undefined, 'cancel'],
   [['accept', 'decline'], 'decline'],
 ] as const)
-  test(`a request over recovery stays visible on Ctrl+P and takes Ctrl+C as ${decision} until the run ends`, async () => {
-    const { app, coordinator, calls } = fake({
-      phase: 'recovery',
+  test(`a replayed request during a native run returns after the command picker and takes Ctrl+C as ${decision}`, async () => {
+    const { app, calls } = fake({
+      phase: 'idle',
       nativeRunning: true,
       requests: [
-        { ...approval, ...(decisions && { decisions: [...decisions] }) },
+        {
+          ...approval,
+          replayed: true,
+          ...(decisions && { decisions: [...decisions] }),
+        },
       ],
-      recovery: {
-        kind: 'pending',
-        identity: 'shown',
-        paths: [],
-        diff: 'New file: x',
-        root: '/m',
-      },
     });
 
     const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
@@ -1292,33 +826,26 @@ for (const [decisions, decision] of [
           : /CTRL\+C DECLINE REQUEST/,
       );
 
-      ui.stdin.write(CTRL_P);
-      await settle();
-      assert.ok(ui.text().includes(approval.title));
+      await commands(ui);
+      ui.stdin.write('\u001b');
+
+      await until('the restored request', () =>
+        ui.text().includes(approval.title),
+      );
+
       ui.stdin.write('\u0003');
       await settle();
       assert.deepEqual(calls, [['respond', approval.id, { decision }]]);
-      coordinator.publish({ nativeRunning: false });
-      await until('the recovery', () => ui.text().includes('a ACCEPT'));
     } finally {
       ui.unmount();
     }
   });
 
-test('a replayed request covers recovery with no native run, and Ctrl+C answers it instead of exiting', async () => {
+test('Ctrl+C answers a replayed request with no native run', async () => {
   let exits = 0;
-
-  const { app, coordinator, calls } = fake({
-    phase: 'recovery',
-    requests: [{ ...approval, replayed: true }],
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      paths: [],
-      diff: 'New file: x',
-      root: '/m',
-    },
-  });
+  const replayed = { ...approval, replayed: true };
+  const next = { ...replayed, id: 'next', title: 'Read another note' };
+  const { app, coordinator, calls } = fake({ requests: [replayed, next] });
 
   const ui = show(
     createElement(App, { coordinator: app, onExit: () => exits++ }),
@@ -1331,123 +858,24 @@ test('a replayed request covers recovery with no native run, and Ctrl+C answers 
     await settle();
     assert.deepEqual(calls, [['respond', approval.id, { decision: 'cancel' }]]);
     assert.equal(exits, 0);
-    coordinator.publish({ requests: [] });
-    await until('the recovery', () => ui.text().includes('a ACCEPT'));
-  } finally {
-    ui.unmount();
-  }
-});
-
-test('a replayed request behind another one still covers recovery with no native run', async () => {
-  let exits = 0;
-
-  const replayed = {
-    ...approval,
-    id: 'r2',
-    title: 'rm -rf dist',
-    replayed: true,
-  };
-
-  const { app, calls } = fake({
-    phase: 'recovery',
-    requests: [{ ...approval, title: 'ls' }, replayed],
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      paths: [],
-      diff: 'New file: x',
-      root: '/m',
-    },
-  });
-
-  const ui = show(
-    createElement(App, { coordinator: app, onExit: () => exits++ }),
-  );
-
-  try {
-    await until('the request', () => ui.text().includes(replayed.title));
-    assert.doesNotMatch(ui.text(), /a ACCEPT/);
-    ui.stdin.write('a');
+    coordinator.publish({ requests: [next] });
+    await until('the next request', () => ui.text().includes(next.title));
     ui.stdin.write('\u0003');
     await settle();
-    assert.deepEqual(calls, [['respond', 'r2', { decision: 'cancel' }]]);
+
+    assert.deepEqual(calls.at(-1), [
+      'respond',
+      next.id,
+      { decision: 'cancel' },
+    ]);
+
     assert.equal(exits, 0);
-  } finally {
-    ui.unmount();
-  }
-});
+    coordinator.publish({ requests: [] });
 
-test('recovery takes no decision while a native run is active', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-  const { app, calls, coordinator } = fake({
-    phase: 'recovery',
-    nativeRunning: true,
-    recovery: {
-      kind: 'conflict',
-      paths: ['global/a.md'],
-      diff: 'conflicting note',
-      root: '/m',
-    },
-  });
-
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
-
-  try {
-    await until('the waiting view', () =>
-      ui.text().includes('WAITING FOR THE NATIVE RUN'),
+    await until('the composer returns', () =>
+      ui.text().includes('Ask the agent'),
     );
-
-    vi.advanceTimersByTime(500);
-    ui.stdin.write('k');
-    await settle();
-    assert.deepEqual(calls, []);
-    coordinator.publish({ nativeRunning: false });
-    vi.advanceTimersByTime(40);
-    await until('the choices', () => ui.text().includes('k KEEP MINE'));
-    vi.advanceTimersByTime(500);
-    ui.stdin.write('k');
-    await until('the keep', () => calls.length === 1);
-    assert.deepEqual(calls, [['recoverMemory', 'keep']]);
   } finally {
     ui.unmount();
-    vi.useRealTimers();
-  }
-});
-
-test('a cancel earlier in the same read stops a discard confirmation', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-
-  const { app, calls } = fake({
-    phase: 'recovery',
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      paths: [],
-      root: '/m',
-      diff: 'unreadable note',
-      discardOnly: true,
-      confirmDiscard: true,
-    },
-  });
-
-  const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
-
-  try {
-    await until('preview', () => ui.text().includes('unreadable note'));
-    vi.advanceTimersByTime(500);
-    ui.stdin.write('d');
-
-    await until('confirmation', () =>
-      ui.text().includes('y DISCARD INCLUDING'),
-    );
-
-    ui.stdin.write('n');
-    ui.stdin.write('y');
-    await settle();
-    assert.deepEqual(calls, []);
-  } finally {
-    ui.unmount();
-    vi.useRealTimers();
   }
 });

@@ -152,7 +152,7 @@ test('a carrier admitted while another familiar blocks the choice cannot wake it
 });
 
 for (const finished of [false, true])
-  test(`canceling in recovery keeps a ${finished ? 'finished' : 'running'} familiar after its source closes`, async (t) => {
+  test(`canceling after source exit keeps a ${finished ? 'finished' : 'running'} familiar after its source closes`, async (t) => {
     const f = register(await delegating(t, true));
     const { coordinator, a, source, run } = f;
     const { session, options } = source;
@@ -169,12 +169,24 @@ for (const finished of [false, true])
       run.end('stopped');
     };
 
+    let canceled = false;
+    const workspace = coordinator['workspace']!;
+    const status = workspace.status.bind(workspace);
+
+    vi.spyOn(workspace, 'status').mockImplementation(async () => {
+      if (!canceled && session.closed) {
+        canceled = true;
+        await coordinator.interrupt();
+      }
+
+      return status();
+    });
+
     const switching = coordinator.selectModel({ agent: 'b', id: 'b-model' });
     await f.sending;
-    assert.equal(coordinator.snapshot.phase, 'recovery');
     assert.equal(session.closed, true);
-    await coordinator.interrupt();
     await switching;
+    assert.equal(canceled, true);
     assert.equal(f.switched(), false);
     assert.equal(run.owner?.released, true);
 
@@ -185,7 +197,6 @@ for (const finished of [false, true])
     }
 
     a.gate!.open();
-    await coordinator.recoverMemory('discard');
     await coordinator.send('Continue');
     assert.equal(f.reported(a.inputs), true);
     assert.equal(JSON.stringify(a.inputs).split(report).length - 1, 1);
@@ -1479,22 +1490,3 @@ for (const mode of ['native run', 'carrier poll', 'mixed command'] as const)
       release.resolve();
     }
   });
-
-test('a detached registration with no further poll releases admission at its deadline', async (t) => {
-  const f = await delegating(t);
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
-
-  try {
-    const publish = f.owner.registration(f.slot.run, Date.now() + 100);
-    publish({ kind: 'familiar-pending' });
-    vi.advanceTimersByTime(99);
-    assert.equal(f.owner.admitting, true);
-    vi.advanceTimersByTime(1);
-    assert.equal(f.owner.admitting, false);
-  } finally {
-    vi.useRealTimers();
-  }
-
-  f.a.gate!.open();
-  await f.sending;
-});

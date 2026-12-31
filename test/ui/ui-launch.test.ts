@@ -15,11 +15,11 @@ import {
   settle,
 } from '../fixtures/ui.js';
 import { until } from '../fixtures/within.js';
-import { unitFixture } from '../fixtures/coordinator.js';
+import { fixture } from '../fixtures/coordinator.js';
 import { record } from '../fixtures/store.js';
 
 test('startup reports missing conversation directories without blocking the initial prompt', async () => {
-  const f = await unitFixture();
+  const f = await fixture();
   await f.coordinator.close();
   const missing = join(f.root, 'missing checkout');
 
@@ -78,7 +78,7 @@ test('startup reports missing conversation directories without blocking the init
 
 for (const unreadable of [false, true]) {
   test(`startup ${unreadable ? 'inspection errors' : 'missing-directory notices'} do not become saved conversation history`, async () => {
-    const f = await unitFixture();
+    const f = await fixture();
     const previous = f.coordinator.snapshot.conversation!.id;
 
     try {
@@ -246,20 +246,6 @@ test('a prompt sent while the load connects goes after the initial prompt, which
 
 for (const [name, update, focusTools] of [
   [
-    'recovery',
-    {
-      phase: 'recovery',
-      recovery: {
-        kind: 'pending',
-        identity: 'shown',
-        paths: [],
-        diff: 'x',
-        root: '/m',
-      },
-    },
-    false,
-  ],
-  [
     'a launch report',
     { phase: 'idle', error: 'These conversations need attention.' },
     false,
@@ -291,11 +277,6 @@ for (const [name, update, focusTools] of [
       }
 
       coordinator.publish(update as Partial<Snapshot>);
-
-      if (update.phase === 'recovery') {
-        await until('recovery', () => ui.text().startsWith(' RECOVERY'));
-        coordinator.publish({ phase: 'idle', recovery: undefined });
-      }
 
       await until('the seeded composer', () =>
         ui.text().includes('┃ say hello'),

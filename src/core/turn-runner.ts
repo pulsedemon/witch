@@ -386,18 +386,15 @@ export class TurnRunner {
 
   async answerPeers(): Promise<boolean> {
     let ran = false;
-    this.host.publish({ answering: true });
 
-    await this.host
-      .operate(async () => {
-        const requests = await this.coordination!.beginAnswer();
+    await this.host.operate(async () => {
+      const requests = await this.coordination!.beginAnswer();
 
-        if (!requests.length) return;
+      if (!requests.length) return;
 
-        const turn = await this.run(answerInstruction, 'answer', { requests });
-        ran = !!turn && !turn.inputUnsent;
-      })
-      .finally(() => this.host.publish({ answering: false }));
+      const turn = await this.run(answerInstruction, 'answer', { requests });
+      ran = !!turn && !turn.inputUnsent;
+    });
 
     return ran;
   }
@@ -413,9 +410,14 @@ export class TurnRunner {
     try {
       const queued = typeof input !== 'string';
       const prompt = queued ? input.join('\n') : input;
+      const setup = { ...options, queued };
+
+      if (queued && options.reviewPrompt !== undefined)
+        setup.canDispatch = () =>
+          !input.some((line) => skillCall(line, this.host.snapshot().skills));
 
       const run = (placement?: TurnPlacement) =>
-        this.runHere(prompt, kind, { ...options, queued, placement });
+        this.runHere(prompt, kind, { ...setup, placement });
 
       if (kind === 'answer' || options.reviewPrompt !== undefined)
         return await run();
@@ -451,7 +453,7 @@ export class TurnRunner {
 
     const session =
       this.link.live(this.host.conversation().agent) ??
-      (await this.connectForTurn(scope));
+      (await this.connectForTurn(scope, 'reconnect'));
 
     if (!session) return;
 
@@ -468,9 +470,8 @@ export class TurnRunner {
       };
     }
 
-    const usage = session.info.hasHistory
-      ? await session.contextUsage()
-      : undefined;
+    const checkUsage = kind !== 'answer' && session.info.hasHistory;
+    const usage = checkUsage ? await session.contextUsage() : undefined;
 
     if (this.host.cancelled() || this.link.session !== session) return;
 
@@ -581,7 +582,11 @@ export class TurnRunner {
       read,
     );
 
+    // a spell listed after the queue took the batch has to wait for the review to finish.
+    let spell = false;
+
     const held = () =>
+      (reviewPrompt !== undefined && (spell ||= canDispatch?.() === false)) ||
       placement?.canStart(activity) === false ||
       (queued && this.host.deliveryHeld());
 
@@ -609,20 +614,18 @@ export class TurnRunner {
     const over = () =>
       this.host.cancelled() ||
       session?.closed === true ||
-      canDispatch?.() === false;
+      (reviewPrompt === undefined && canDispatch?.() === false);
 
-    // a closed adapter can return unsent without ever reaching its first-write check.
     const closedBeforeStart = () =>
       session?.closed &&
       !this.host.cancelled() &&
       placement?.canStart(activity) === false;
 
     const interrupted = () =>
-      closedBeforeStart()
+      answer || closedBeforeStart()
         ? unsentInput()
         : { status: 'interrupted' as const, text: '' };
 
-    // a hold that vetoes a phase before any native write leaves it to resume when delivery reopens
     if (
       workPhase &&
       session &&
@@ -912,13 +915,7 @@ export class TurnRunner {
             reviewPrompt === undefined &&
             this.reports.available(options.phaseReports, session.info.id);
 
-          // Claude Code can list a prompt as a spell after delivery took it as text, and a spell waits for the review's end
-          if (
-            (silent === 'reports' && !eligible) ||
-            (reviewPrompt !== undefined &&
-              skillCall(prompt, this.host.snapshot().skills))
-          )
-            return unsentInput();
+          if (silent === 'reports' && !eligible) return unsentInput();
 
           if (!ready)
             result =
@@ -1115,7 +1112,9 @@ export class TurnRunner {
                 refreshContext: recovery.refreshContext,
                 beforeInput: options.checkRepairCheckout
                   ? () => checked(options.checkRepairCheckout)
-                  : undefined,
+                  : reviewPrompt !== undefined
+                    ? async () => dispatch()
+                    : undefined,
                 canDispatch:
                   placement ||
                   canDispatch ||
@@ -1184,7 +1183,8 @@ export class TurnRunner {
       reserved?.settle(result);
 
       const vetoed =
-        result.inputUnsent && (placement?.vetoed || closedBeforeStart());
+        result.inputUnsent &&
+        (spell || placement?.vetoed || closedBeforeStart());
 
       // a later memory failure cannot undo delivery of the outcome
       if (bound && report && inputSent && !vetoed) report.receipt = result;
@@ -1280,6 +1280,7 @@ export class TurnRunner {
       // rollback or operation settlement must keep the notes' author until the destination is quiet.
       if (!vetoed)
         await this.finishActivity(activity, this.compaction.failure ?? result, {
+          peerAnswer: !!answer,
           ownsWrites:
             queued && kind === 'turn' && !this.compaction.failure
               ? ownsWrites
@@ -1348,14 +1349,15 @@ export class TurnRunner {
     }: CompactOptions,
   ): Promise<TurnResult> {
     const { activity, scope } = await this.host.beginActivity('turn', read);
+    const manual = read === undefined;
 
     const admitted = () =>
-      (!workPhase || canDispatch?.() !== false) &&
+      ((!manual && !workPhase) || canDispatch?.() !== false) &&
       placement?.canStart(activity) !== false &&
       (!queued || !this.host.deliveryHeld(true));
 
     const result = await compactSession(
-      () => this.connectForTurn(scope, queued ? admitted : undefined),
+      () => this.connectForTurn(scope, queued ? admitted : 'turn'),
       () => this.host.cancelled(),
       (text) => this.host.notice(text),
       admitted,
@@ -1421,11 +1423,13 @@ export class TurnRunner {
     activity: Activity,
     result: TurnResult,
     {
+      peerAnswer = false,
       ownsWrites,
       bound = false,
       shellHeld = false,
       pendingReviewPrompt = false,
     }: {
+      peerAnswer?: boolean;
       ownsWrites?: () => boolean;
       bound?: boolean;
       shellHeld?: boolean;
@@ -1448,32 +1452,34 @@ export class TurnRunner {
         this.host.failed(true);
     }
 
-    await endActivity(
-      this.host.workspace(),
-      conversation,
-      activity,
-      completed,
-      () => this.host.acceptMemory(activity.agent),
-      result.status === 'failed' && result.exhausted && ownsWrites
-        ? {
-            ownsWrites: () =>
-              !result.mixedMemory && !result.inputUnread && ownsWrites(),
-            persist: () => this.host.save(),
-          }
-        : undefined,
-    );
+    // the answer runs separately. any drafts still belong to the owner's native session.
+    if (!peerAnswer)
+      await endActivity(
+        this.host.workspace(),
+        conversation,
+        activity,
+        completed,
+        () => this.host.acceptMemory(activity.agent),
+        result.status === 'failed' && result.exhausted && ownsWrites
+          ? {
+              ownsWrites: () =>
+                !result.mixedMemory && !result.inputUnread && ownsWrites(),
+              persist: () => this.host.save(),
+            }
+          : undefined,
+      );
 
     if (completed) this.usage.others(activity.agent, conversation.cwd);
   }
 
-  private async connectForTurn(scope: MemoryScope, ready?: () => boolean) {
+  private async connectForTurn(
+    scope: MemoryScope,
+    admission: 'turn' | 'reconnect' | (() => boolean) = 'turn',
+  ) {
+    if (this.host.cancelled()) return;
+
     try {
-      return await this.link.connect(
-        undefined,
-        scope,
-        undefined,
-        ready ?? 'opening',
-      );
+      return await this.link.connect(undefined, scope, undefined, admission);
     } catch (error) {
       if (!this.host.cancelled() || !aborted(error)) throw error;
     }

@@ -396,7 +396,7 @@ test('a request from a native run hands off its available context without a user
   assert.deepEqual(h.codex.inputs[0]!.familiarReports, [reported(h)]);
 });
 
-test('late memory during disconnect holds the review until recovery completes', async (t) => {
+test('late memory during disconnect is archived before the review continues', async (t) => {
   const h = await setup(t, true);
   const { session, options } = h.claude.sessions.at(-1)!;
   const close = session.close.bind(session);
@@ -411,10 +411,8 @@ test('late memory during disconnect holds the review until recovery completes', 
   });
 
   await h.coordinator.send('Work');
-  assert.equal(h.coordinator.snapshot.phase, 'recovery');
-  assert.equal(h.codex.inputs.length, 0);
-  await h.coordinator.recoverMemory('accept');
   await settled(h);
+  assert.match(h.notices().join('\n'), /Using accepted memory\./);
   assert.equal(h.codex.inputs.length, 1);
   assert.equal(h.codex.inputs[0]!.purpose, 'review-continuation');
   assert.deepEqual(h.codex.inputs[0]!.familiarReports, [reported(h)]);

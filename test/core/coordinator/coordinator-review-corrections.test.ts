@@ -778,7 +778,7 @@ test('a close while a correction waits for a self-started run records that Witch
   );
 });
 
-test('a publication conflict after a correction stops the review and names the conflict', async (t) => {
+test('a publication conflict after a correction archives the local notes and continues the review', async (t) => {
   const h = await harness(t, undefined, coordinationFixture);
 
   h.state.outcome = (round, { runtime }) =>
@@ -786,7 +786,9 @@ test('a publication conflict after a correction stops the review and names the c
       ? {
           findings: [{ line: 5, blocking: true, summary: 'remember:mine' }],
         }
-      : {};
+      : round === 2
+        ? resolved('line 5 is fixed')
+        : {};
 
   h.corrections.push(() => h.setLines({ 5: 'fixed five' }));
   const gate = new TurnGate();
@@ -795,15 +797,16 @@ test('a publication conflict after a correction stops the review and names the c
   await within(gate.entered, 3000, 'the correction turn');
   await h.publishOutside('theirs');
   gate.open();
-  assert.equal(await reviewing, false);
-  assert.equal(h.rounds.length, 1);
-  assert.equal(h.coordinator.snapshot.recovery?.kind, 'conflict');
-  assert.equal(h.notice('Review finished'), undefined);
+  assert.equal(await reviewing, true, h.notices().join('\n'));
+  assert.equal(h.rounds.length, 2);
 
-  assert.equal(
-    h.notice('Review stopped'),
-    "Review stopped: round 1 did not complete: memory notes conflict with another conversation's",
+  assert.ok(
+    h.coordinator.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
   );
+
+  assert.equal(h.notice('Review stopped'), undefined);
 
   assert.equal(
     await h.f.memory.read(
@@ -813,13 +816,8 @@ test('a publication conflict after a correction stops the review and names the c
     'theirs',
   );
 
-  await h.coordinator.recoverMemory('keep');
   await h.coordinator.send('after');
-
-  assert.match(
-    h.claude.inputs.at(-1)!.context!,
-    /Witch ran \/review plan\.md: round 1 did not complete: memory notes conflict with another conversation's · 1 round · 1 blocker sent for correction · /,
-  );
+  assert.equal(h.claude.inputs.at(-1)!.prompt, 'after');
 });
 
 test("a final turn's memory publication failure fails the review and names the failure", async (t) => {

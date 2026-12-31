@@ -25,18 +25,8 @@ function waiting(snapshot: Snapshot) {
       }[request.kind],
     };
 
-  // recovery takes no decision while a native run is active
-  if (
-    (snapshot.phase === 'recovery' && !snapshot.nativeRunning) ||
-    snapshot.phase === 'error'
-  )
-    return {
-      key: `${conversation}/${snapshot.phase}`,
-      reason:
-        snapshot.phase === 'recovery'
-          ? 'Memory recovery required'
-          : 'Restart required',
-    };
+  if (snapshot.phase === 'error')
+    return { key: `${conversation}/error`, reason: 'Restart required' };
 
   return undefined;
 }
@@ -47,7 +37,6 @@ function settled(snapshot: Snapshot): boolean {
     (snapshot.phase === 'idle' || !!snapshot.answering) &&
     !snapshot.queue.length &&
     !snapshot.requests.length &&
-    !snapshot.recovery &&
     !snapshot.error
   );
 }
@@ -253,11 +242,7 @@ export function watchTerminal(
     const completed = snapshot.completedTurn;
     const run = snapshot.completedRun;
 
-    if (
-      snapshot.phase === 'recovery' ||
-      snapshot.phase === 'error' ||
-      snapshot.error
-    ) {
+    if (snapshot.phase === 'error' || snapshot.error) {
       delivered = completed;
       deliveredRun = run;
     }
@@ -303,6 +288,7 @@ export function watchTerminal(
         return (
           latest.conversation?.id === owner &&
           latest.completedRun === run &&
+          (!latest.automatic || latest.answering) &&
           settled(latest) &&
           !runningBackground(latest)
         );

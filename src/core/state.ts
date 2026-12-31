@@ -103,7 +103,6 @@ export const phaseSchema = z.enum([
   'running',
   'compacting',
   'switching',
-  'recovery',
   'editing',
   'cleaning',
   'closing',

@@ -8,7 +8,7 @@ import type { UserRequest } from '../../../src/agents/types.js';
 import type { CoordinationSnapshot } from '../../../src/core/coordination/coordination-state.js';
 import type { Snapshot, TimedSubagent } from '../../../src/core/snapshot.js';
 import { watchTerminal } from '../../../src/ui/terminal/terminal.js';
-import { unitFixture as coordinatorFixture } from '../../fixtures/coordinator.js';
+import { fixture as coordinatorFixture } from '../../fixtures/coordinator.js';
 import { record } from '../../fixtures/store.js';
 
 function source<T>(snapshot: T) {
@@ -238,55 +238,32 @@ test('unrelated updates preserve reminder deadlines, and each next request gets 
   assert.equal(notices().length, 4);
 });
 
-test('recovery and fatal errors repeat in view order, while ordinary idle reports stay quiet', (t) => {
+test('approvals and fatal errors alert while ordinary idle reports stay quiet', (t) => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-
-  const recovery = {
-    kind: 'pending' as const,
-    identity: 'shown',
-    paths: [],
-    diff: '+pending note',
-    root: '/memory',
-  };
-
-  const { coordinator, stop, notices } = fixture({
-    phase: 'recovery',
-    recovery,
-    requests: [approval],
-  });
-
+  const { coordinator, stop, notices } = fixture({ requests: [approval] });
   t.onTestFinished(stop);
   assert.deepEqual(notices(), ['Approval required: First task']);
   coordinator.publish({ requests: [] });
   vi.advanceTimersByTime(15_000);
-
-  assert.deepEqual(notices().slice(1), [
-    'Memory recovery required: First task',
-    'Memory recovery required: First task',
-  ]);
-
-  coordinator.publish({ phase: 'editing', recovery: undefined });
+  coordinator.publish({ phase: 'editing' });
   vi.advanceTimersByTime(30_000);
-  assert.equal(notices().length, 3);
-  coordinator.publish({ phase: 'recovery', recovery });
-  assert.equal(notices().length, 4);
+  assert.equal(notices().length, 1);
 
   coordinator.publish({
     phase: 'error',
-    recovery: undefined,
     error: 'Lost session',
   });
 
   vi.advanceTimersByTime(15_000);
 
-  assert.deepEqual(notices().slice(4), [
+  assert.deepEqual(notices().slice(1), [
     'Restart required: First task',
     'Restart required: First task',
   ]);
 
   coordinator.publish({ phase: 'idle', error: 'Ordinary report' });
   vi.advanceTimersByTime(30_000);
-  assert.equal(notices().length, 6);
+  assert.equal(notices().length, 3);
 });
 
 test('terminal framing sanitizes names and preserves reasons within the UTF-8 limit', (t) => {
@@ -457,7 +434,6 @@ test('the idle gap before a queued turn cannot announce its predecessor', async 
 });
 
 for (const condition of [
-  'recovery',
   'error',
   'report',
   'closing',
@@ -469,18 +445,7 @@ for (const condition of [
     t.onTestFinished(stop);
     coordinator.publish({ completedTurn: 'finished', completedRun: 'ran' });
 
-    if (condition === 'recovery')
-      coordinator.publish({
-        phase: 'recovery',
-        recovery: {
-          kind: 'pending',
-          identity: 'shown',
-          paths: [],
-          diff: '+note',
-          root: '/memory',
-        },
-      });
-    else if (condition === 'error')
+    if (condition === 'error')
       coordinator.publish({ phase: 'error', error: 'Session lost' });
     else if (condition === 'closing') coordinator.publish({ phase: 'closing' });
     else if (condition === 'report')
@@ -502,7 +467,6 @@ for (const condition of [
     coordinator.publish({
       phase: 'idle',
       error: undefined,
-      recovery: undefined,
     });
 
     await next();
@@ -766,7 +730,6 @@ for (const invalid of [
   { phase: 'running' },
   { queue: ['next'] },
   { requests: [approval] },
-  { phase: 'recovery' },
   { error: 'failure' },
   { completedTurn: 'replacement' },
   { conversation: record('other', '/elsewhere') },
@@ -784,6 +747,7 @@ for (const invalid of [
 
 for (const invalid of [
   { nativeRunning: true, completedRun: undefined },
+  { automatic: true },
   { backgroundCommands: [brew] },
   { queue: ['next'] },
   { conversation: record('other', '/elsewhere') },
@@ -805,9 +769,9 @@ test('a scheduled run completion rides a peer answer, but other work during its 
   f.coordinator.publish({ completedRun: 'ran' });
   await next();
   assert.equal(f.attempts.length, 1);
-  // a peer answer runs as automatic work, published before the answer itself
-  f.coordinator.publish({ automatic: true });
-  f.coordinator.publish({ phase: 'running', answering: true });
+  f.coordinator.publish({ automatic: true, answering: true });
+  assert.ok(f.attempts[0]!.message());
+  f.coordinator.publish({ phase: 'running' });
   await f.finish(0);
   assert.deepEqual(f.notices(), ['Turn complete: First task']);
   f.coordinator.publish({ phase: 'idle', answering: false, automatic: false });
@@ -907,26 +871,30 @@ test('a scheduling failure reports once without retrying output while bells and 
   assert.equal(f.output.filter((x) => x === '\u0007').length, 5);
 });
 
-test('recovery alerts wait for an active native run to end', (t) => {
+test('an archive notice stays quiet in the terminal after a native run ends', (t) => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
 
-  const { coordinator, stop, notices } = fixture({
-    phase: 'recovery',
+  const { coordinator, stop, notices, output } = fixture({
     nativeRunning: true,
-    recovery: {
-      kind: 'pending',
-      identity: 'shown',
-      paths: [],
-      diff: '+pending note',
-      root: '/memory',
-    },
   });
 
   t.onTestFinished(stop);
+
+  coordinator.publish({
+    items: [
+      {
+        id: 'archive-notice',
+        cwd: '/project',
+        kind: 'notice',
+        text: 'Memory archive first/archive-id kept locally. Using accepted memory.',
+      },
+    ],
+  });
+
+  coordinator.publish({ nativeRunning: false });
   vi.advanceTimersByTime(30_000);
   assert.deepEqual(notices(), []);
-  coordinator.publish({ nativeRunning: false });
-  assert.deepEqual(notices(), ['Memory recovery required: First task']);
+  assert.ok(!output.includes('\u0007'));
 });
 
 test('a pending exit lets a run alert through', async (t) => {

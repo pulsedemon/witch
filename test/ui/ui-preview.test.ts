@@ -1001,19 +1001,13 @@ test('the wheel stays with visible transcript text until Restore draws the cropp
   assert.ok(text().includes('rows 2–6 of 48'));
 });
 
-for (const page of ['help', 'recovery', 'approval'] as const)
+for (const page of ['help', 'approval'] as const)
   test(`a wheel over the outgoing preview cannot scroll the pending ${page} page`, async () => {
     const terminal = await interactiveApp();
     const { owner, coordinator, send, flush, text } = terminal;
     await change(() => owner.show(tall(48)));
     await flush();
-
-    const first =
-      page === 'help'
-        ? 'COMMANDS'
-        : page === 'recovery'
-          ? 'history 0'
-          : approval.title;
+    const first = page === 'help' ? 'COMMANDS' : approval.title;
 
     await change(() => {
       flushSync(() => send(page === 'help' ? '/help' : 'q'));
@@ -1021,20 +1015,9 @@ for (const page of ['help', 'recovery', 'approval'] as const)
 
       if (page === 'help') flushSync(() => send(ENTER));
       else {
-        coordinator.publish(
-          page === 'approval'
-            ? { requests: [{ ...approval, detail: history.text }] }
-            : {
-                phase: 'recovery',
-                recovery: {
-                  kind: 'pending',
-                  identity: 'shown',
-                  root: '/work',
-                  paths: [],
-                  diff: history.text,
-                },
-              },
-        );
+        coordinator.publish({
+          requests: [{ ...approval, detail: history.text }],
+        });
 
         flushSync(() => owner.show({ ...tall(48), title: 'Incoming' }));
       }
@@ -1121,65 +1104,6 @@ test('the next question in the same request owns the wheel only once drawn', asy
   await flush();
   assert.ok(text().includes('Question 2/2'));
   assert.ok(!text().includes('Second question'), text());
-});
-
-test('discard waits for Ink to draw the confirmation for unchecked notes', async () => {
-  const { app, calls, coordinator } = fake({
-    phase: 'recovery',
-    recovery: {
-      kind: 'pending',
-      root: '/m',
-      paths: [],
-      diff: history.text,
-      discardOnly: true,
-      confirmDiscard: true,
-    },
-  });
-
-  const view = () => createElement(App, { coordinator: app, onExit() {} });
-  const { ui, stdout, send, flush, text } = await interactive(view(), 100, 12);
-  await advance(500);
-
-  await change(() => {
-    flushSync(() => send(DOWN));
-    flushSync(() => send('d'));
-    assert.match(text(), /d DISCARD/);
-    send('y');
-  });
-
-  assert.deepEqual(calls, []);
-  await flush();
-  assert.match(text(), /y DISCARD INCLUDING/);
-
-  await change(() => {
-    flushSync(() => send(DOWN));
-    stdout.columns = 35;
-    stdout.emit('resize');
-    send('y');
-    flushSync(() => ui.rerender(view()));
-    send('y');
-  });
-
-  assert.deepEqual(calls, []);
-  await flush();
-  assert.match(text(), /UNCHECKED\s+FILES/);
-
-  await change(() => {
-    flushSync(() => send(DOWN));
-
-    for (const nativeRunning of [true, false]) {
-      coordinator.publish({ nativeRunning });
-      flushSync(() => ui.rerender(view()));
-    }
-
-    send('y');
-  });
-
-  assert.deepEqual(calls, []);
-  await flush();
-  assert.match(text(), /y DISCARD INCLUDING/);
-  await change(() => send('y'));
-  assert.deepEqual(calls, [['recoverMemory', 'discard']]);
 });
 
 test('Enter declines until Ink redraws the request after a blank page', async () => {

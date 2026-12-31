@@ -421,8 +421,13 @@ test('a planner resumed after memory recovery can yield to execution', async (t)
     };
 
   await c.send('plan and implement');
-  assert.equal(c.snapshot.phase, 'recovery');
-  await c.recoverMemory('accept');
+
+  assert.ok(
+    c.snapshot.items.some(({ text }) =>
+      text.includes('Using accepted memory.'),
+    ),
+  );
+
   assert.equal(codex.inputs.length, 2);
   assert.match(codex.inputs[0]!.prompt, /plan phase/);
   assert.match(codex.inputs[1]!.prompt, /execute phase/);
@@ -430,7 +435,7 @@ test('a planner resumed after memory recovery can yield to execution', async (t)
 });
 
 for (const between of ['nothing', '/clear', 'an unrelated request'] as const)
-  test(`execution after separate approval and ${between} carries only its own images`, async (t) => {
+  test(`execution after separate approval and ${between} keeps the planning images only when nothing intervenes`, async (t) => {
     const { h, c, claude, codex } = await setup(t);
     let n = 0;
 
