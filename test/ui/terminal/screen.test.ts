@@ -97,33 +97,39 @@ function reportCursor(tty: Tty, keys: Keys, shellRows: number) {
   return row;
 }
 
-test('Ctrl+L in a read with text clears stray output without changing the pointer over a link', async () => {
-  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
-  const { tty, screen, keys, stdout, instance, drafts } = renderWithLink();
+test.each([
+  ['Ctrl+L in a read with text', '\u000cx', 'x'],
+  ['an unbracketed paste with a form feed', 'one\ftwo', 'onetwo'],
+])(
+  '%s clears stray output without changing the pointer over a link',
+  async (_, input, text) => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const { tty, screen, keys, stdout, instance, drafts } = renderWithLink();
 
-  try {
-    await instance.waitUntilRenderFlush();
-    assert.match(stripAnsi(tty.output), /^ IDLE\b/);
-    assert.equal(screen.linkAt(1, 2), docs);
-    assert.equal(screen.point(1, 2), hand);
-    // tag the stray byte with a link so Screen can track its cell independently of Ink.
-    stdout.write(`\u001b[H${link('^', docs + '/stray')}`);
-    tty.output = '';
-    vi.advanceTimersByTime(5000);
-    await instance.waitUntilRenderFlush();
-    assert.equal(screen.linkAt(0, 0), docs + '/stray');
-    keys.emit('data', '\u000cx');
-    await instance.waitUntilRenderFlush();
-    assert.deepEqual(drafts.at(-1), ['c', 'x']);
-    assert.equal(screen.linkAt(0, 0), undefined);
-    assert.match(stripAnsi(tty.output), /^ IDLE\b/);
-    assert.equal(screen.linkAt(1, 2), docs);
-    assert.ok(!tty.output.includes('\u001b]22;'));
-    assert.equal(screen.point(0, 0), arrow);
-  } finally {
-    instance.unmount();
-  }
-});
+    try {
+      await instance.waitUntilRenderFlush();
+      assert.match(stripAnsi(tty.output), /^ IDLE\b/);
+      assert.equal(screen.linkAt(1, 2), docs);
+      assert.equal(screen.point(1, 2), hand);
+      // tag the stray byte with a link so Screen can track its cell independently of Ink.
+      stdout.write(`\u001b[H${link('^', docs + '/stray')}`);
+      tty.output = '';
+      vi.advanceTimersByTime(5000);
+      await instance.waitUntilRenderFlush();
+      assert.equal(screen.linkAt(0, 0), docs + '/stray');
+      keys.emit('data', input);
+      await instance.waitUntilRenderFlush();
+      assert.deepEqual(drafts.at(-1), ['c', text]);
+      assert.equal(screen.linkAt(0, 0), undefined);
+      assert.match(stripAnsi(tty.output), /^ IDLE\b/);
+      assert.equal(screen.linkAt(1, 2), docs);
+      assert.ok(!tty.output.includes('\u001b]22;'));
+      assert.equal(screen.point(0, 0), arrow);
+    } finally {
+      instance.unmount();
+    }
+  },
+);
 
 test('Ctrl+L leaves the shell untouched on a TTY when Ink is noninteractive', async () => {
   const { tty, keys, instance, drafts } = renderWithLink({
@@ -207,6 +213,29 @@ test('a mode report inside a bracketed paste cannot change where Ctrl+L redraws'
     assert.equal(display.linkAt(79, 2), undefined);
     assert.equal(display.linkAt(0, 0), shell);
     assert.equal(display.linkAt(0, 3), docs);
+  } finally {
+    instance.unmount();
+  }
+});
+
+test('a lone unbracketed pasted newline submits like Enter', async () => {
+  const { keys, instance, calls, drafts } = renderWithLink();
+
+  try {
+    await instance.waitUntilRenderFlush();
+    keys.emit('data', 'message');
+    keys.emit('data', '\u001b[200~\n\u001b[201~');
+    await instance.waitUntilRenderFlush();
+    assert.deepEqual(drafts.at(-1), ['c', 'message\n']);
+    assert.ok(calls.every(([name]) => name !== 'send'));
+    // tmux sends a lone unbracketed pasted newline as the same carriage return as Enter.
+    keys.emit('data', '\r');
+    await instance.waitUntilRenderFlush();
+
+    assert.deepEqual(
+      calls.filter(([name]) => name === 'send'),
+      [['send', 'message\n', { composer: true }]],
+    );
   } finally {
     instance.unmount();
   }
