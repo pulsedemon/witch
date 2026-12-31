@@ -192,18 +192,16 @@ for (const completed of [true, false])
   });
 
 test('a finished cleanup away from its switch follows its install refresh only to a commit the refresh published', async () => {
-  const { checkout, tip, progress } = await switched();
-  await git(checkout, 'commit', '--allow-empty', '-m', 'on main');
-  const head = await git(checkout, 'rev-parse', 'HEAD');
+  const { checkout, other, tip, progress } = await switched();
+  const head = await advanceFromRemote(checkout, other);
   const request = pullRequest(tip);
   const result = await cleanUpMerge(checkout, request, idle, { progress });
   // the refresh planned a fast-forward and was interrupted before its ref update, and the base moved there since
-  await git(checkout, 'commit', '--allow-empty', '-m', 'planned target');
-  const target = await git(checkout, 'rev-parse', 'HEAD');
+  const target = await advanceFromRemote(checkout, other);
 
   const checkpoint: CheckoutProgress = {
     phase: 'checking',
-    head: target,
+    head,
     target,
   };
 

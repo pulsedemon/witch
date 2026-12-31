@@ -313,10 +313,15 @@ export async function interrupt(
   marker: string,
   progress: MergeCleanup,
 ) {
-  await writeFile(marker, '');
+  await writeFile(marker, 'waiting', { flag: 'wx' });
   await utimes(marker, 0, 0);
   const controller = new AbortController();
-  const limit = AbortSignal.any([signal, controller.signal]);
+
+  const entered = written(
+    marker,
+    async () => (await stat(marker)).mtimeMs !== 0,
+    AbortSignal.any([signal, controller.signal]),
+  );
 
   const outcome = cleanUpMerge(checkout, pullRequest(tip), idle, {
     signal: controller.signal,
@@ -326,19 +331,18 @@ export async function interrupt(
     (error: unknown) => ({ error }),
   );
 
+  let stopped;
+
   try {
-    await Promise.race([
-      outcome,
-      written(marker, async () => (await stat(marker)).mtimeMs !== 0, limit),
-    ]);
+    await Promise.race([outcome, entered]);
   } finally {
     controller.abort();
+    stopped = await outcome;
   }
 
-  const stopped = await outcome;
   assert.ok('error' in stopped, 'the cleanup finished instead of stopping');
-  // cleanup tells its own cancellation from a failure by identity, so an equal error would not do
-  assert.equal(stopped.error, controller.signal.reason);
+
+  if (stopped.error !== controller.signal.reason) throw stopped.error;
 }
 
 export async function mergedOrigin(

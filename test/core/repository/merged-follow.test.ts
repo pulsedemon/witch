@@ -97,11 +97,12 @@ test('a merge that lands with the checkout on the base is cleaned up through the
       coordinator.publish();
 
       try {
-        const result = await cleanUpMerge(checkout, pullRequest, idle, {
+        const running = cleanUpMerge(checkout, pullRequest, idle, {
           progress,
         });
 
-        cleaned.resolve(result);
+        cleaned.resolve(running);
+        const result = await running;
 
         return typeof result === 'object' ? true : (result ?? false);
       } finally {

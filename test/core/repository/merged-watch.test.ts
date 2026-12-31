@@ -911,7 +911,7 @@ for (const hold of [
     const { calls, publishRepository, publish, progress } = fixture(
       t.onTestFinished,
       async (requested, _install, cleanup = {}) => {
-        const result = await cleanUpMerge(
+        const running = cleanUpMerge(
           checkout,
           requested,
           async () =>
@@ -921,7 +921,8 @@ for (const hold of [
           { progress: cleanup },
         );
 
-        (calls.length === 1 ? first : second).resolve(result);
+        (calls.length === 1 ? first : second).resolve(running);
+        const result = await running;
 
         return typeof result === 'object' ? true : (result ?? false);
       },
@@ -938,8 +939,11 @@ for (const hold of [
 
       assert.deepEqual(calls, []);
       assert.ok(await exists(plan));
-      await publish({ phase: 'idle' });
-      const result = await first.promise;
+
+      const [, result] = await Promise.all([
+        publish({ phase: 'idle' }),
+        first.promise,
+      ]);
 
       if (hold === 'none') {
         assert.equal(typeof result === 'object' && result.cleaned, true);
@@ -965,8 +969,7 @@ for (const hold of [
 
       await git(checkout, 'config', 'branch.feat/x.merge', 'refs/heads/feat/x');
       applies = false;
-      await advance(5000);
-      const kept = await second.promise;
+      const [, kept] = await Promise.all([advance(5000), second.promise]);
       assert.equal(progress[1], progress[0]);
       assert.equal(typeof kept === 'object' && kept.cleaned, false);
 
