@@ -390,7 +390,13 @@ for (const [mode, expected, nextWord] of [
 for (const covered of [false, true]) {
   test(`a ${covered ? 'covered ' : ''}command page retains its paragraph offset through width changes`, async () => {
     const { app, coordinator } = fake({});
-    const ui = show(createElement(App, { coordinator: app, onExit() {} }));
+
+    const ui = show(
+      createElement(App, { coordinator: app, onExit() {} }),
+      100,
+      42,
+    );
+
     const first = () => ui.text().split('\n')[2]!.trim();
 
     try {
@@ -398,7 +404,7 @@ for (const covered of [false, true]) {
       ui.stdin.write('\u001b[6~');
 
       await until('scrolled help page', () =>
-        first().startsWith('Option+F as Option+'),
+        first().startsWith('sandbox, and the agent then replies'),
       );
 
       const before = first();
@@ -411,7 +417,7 @@ for (const covered of [false, true]) {
         );
       }
 
-      ui.resize(20, 40);
+      ui.resize(20, 42);
 
       if (covered) {
         await until('narrow approval', () =>
@@ -424,7 +430,7 @@ for (const covered of [false, true]) {
         coordinator.publish({ requests: [] });
       }
 
-      await until('narrow paragraph', () => first() === 'Option+F as');
+      await until('narrow paragraph', () => first() === 'without a sandbox,');
 
       assert.ok(
         ui
@@ -436,7 +442,7 @@ for (const covered of [false, true]) {
           .includes(before.slice(0, 20)),
       );
 
-      ui.resize(100, 40);
+      ui.resize(100, 42);
       await until('restored paragraph offset', () => first() === before);
     } finally {
       ui.unmount();
