@@ -1168,13 +1168,16 @@ for (const afterSwitch of [true, false])
       await git(checkout, 'config', 'branch.feat/x.merge', 'refs/heads/feat/x');
     }
 
+    const included = join(root, 'included');
+    await write(included, '[branch "feat/x"]\n description = retained\n');
+    await git(checkout, 'config', 'include.path', included);
     const removed = join(root, 'config-removed');
 
     await withGit(
       root,
       ['--remove-section'],
       `
-if (args.includes('branch.feat/x')) {
+if (!args.includes('--file') && args.includes('branch.feat/x')) {
   const result = run(args);
   if (result.status !== 0) process.exit(result.status ?? 1);
   writeFileSync(${JSON.stringify(removed)}, '');
@@ -1205,6 +1208,60 @@ if (args.includes('branch.feat/x')) {
     );
 
     assert.equal(await exists(plan), true);
+  });
+
+for (const replacement of [false, true])
+  test(`interruption during config verification ${replacement ? 'preserves an included replacement' : 'records the completed removal'}`, async ({
+    signal,
+  }) => {
+    const { root, checkout, tip, plan, progress } = await switched();
+    const included = join(root, 'included');
+    const removed = join(root, 'removed');
+    const verifying = join(root, 'verifying');
+    await write(included, '[branch "feat/x"]\n description = original\n');
+    await git(checkout, 'config', 'include.path', included);
+
+    await withGit(
+      root,
+      ['--remove-section', '--show-origin'],
+      `
+if (args.includes('--remove-section') && !args.includes('--file')) {
+  const result = run(args);
+  if (result.status !== 0) process.exit(result.status ?? 1);
+  writeFileSync(${JSON.stringify(removed)}, '');
+  process.exit(0);
+}
+if (args.includes('--show-origin') && existsSync(${JSON.stringify(removed)}) &&
+    readFileSync(${JSON.stringify(verifying)}, 'utf8') === 'waiting') {
+  ${replacement ? `writeFileSync(${JSON.stringify(included)}, '[branch "feat/x"]\\n description = replacement\\n');` : ''}
+  writeFileSync(${JSON.stringify(verifying)}, 'verifying');
+  spawnSync('/bin/sleep', ['30']);
+}
+`,
+      () => interrupt(signal, checkout, tip, verifying, progress),
+    );
+
+    assert.equal(await exists(plan), true);
+
+    if (replacement) {
+      assert.equal(progress.unconfirmed, true);
+
+      assert.equal(
+        await git(checkout, 'config', 'branch.feat/x.description'),
+        'replacement',
+      );
+    } else {
+      assert.equal(progress.unset, '');
+      assert.equal(progress.unconfirmed, undefined);
+
+      assert.equal(
+        await git(checkout, 'config', 'branch.feat/x.description'),
+        'original',
+      );
+
+      await cleanUpMerge(checkout, pullRequest(tip), idle, { progress });
+      assert.equal(await exists(plan), false);
+    }
   });
 
 for (const replacement of [false, true])

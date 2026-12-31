@@ -955,32 +955,59 @@ test('finished config and plan checkpoints are not held again', async (t) => {
   );
 });
 
-test('cleanup interrupted while its leftovers are held stops with the caller’s reason and finishes on retry', async ({
-  signal,
-}) => {
-  const { root, checkout, tip, plan } = await alreadyGone();
-  const marker = join(root, 'removing');
-  const progress: MergeCleanup = {};
+for (const replacement of [false, true])
+  test(`retry of an interrupted removal ${replacement ? 'keeps replacement config' : 'ignores unrelated config writes'}`, async ({
+    signal,
+  }) => {
+    const { root, checkout, tip, plan } = await alreadyGone();
+    const marker = join(root, 'removing');
+    const progress: MergeCleanup = {};
 
-  await withGit(
-    root,
-    ['--remove-section'],
-    `if (args[1] === '--remove-section') {
+    await withGit(
+      root,
+      ['--remove-section'],
+      `if (args[1] === '--remove-section') {
   writeFileSync(${JSON.stringify(marker)}, '');
   run(['-c', 'alias.hold=!sleep 30', 'hold']);
 }`,
-    () => interrupt(signal, checkout, tip, marker, progress),
-  );
+      () => interrupt(signal, checkout, tip, marker, progress),
+    );
 
-  assert.deepEqual(
-    await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
-    {
-      text: '#7 merged: stayed on main and pulled. feat/x was already gone; removed plan x.md.',
-      cleaned: true,
-    },
-  );
+    assert.equal(progress.unset, undefined);
+    assert.equal(await exists(plan), true);
+    await git(checkout, 'config', 'branch.other.remote', 'other');
 
-  assert.equal(await config(checkout), '');
-  assert.equal(await exists(plan), false);
-  await git(checkout, 'update-ref', 'refs/heads/feat/x', tip);
-});
+    if (replacement)
+      await git(checkout, 'config', 'branch.feat/x.description', 'replacement');
+
+    if (replacement) {
+      assert.deepEqual(
+        await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+        {
+          text: '#7 merged: stayed on main. feat/x was already gone, but its config changed, so its config and plans stayed.',
+          cleaned: false,
+        },
+      );
+
+      assert.equal(
+        await git(checkout, 'config', 'branch.feat/x.description'),
+        'replacement',
+      );
+
+      assert.equal(await exists(plan), true);
+
+      return;
+    }
+
+    assert.deepEqual(
+      await cleanUpMerge(checkout, pullRequest(tip), idle, { progress }),
+      {
+        text: '#7 merged: stayed on main and pulled. feat/x was already gone; removed plan x.md.',
+        cleaned: true,
+      },
+    );
+
+    assert.equal(await config(checkout), '');
+    assert.equal(await exists(plan), false);
+    await git(checkout, 'update-ref', 'refs/heads/feat/x', tip);
+  });

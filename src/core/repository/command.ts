@@ -72,7 +72,7 @@ async function cancellable(
 
   for (const name of ['stdout', 'stderr'] as const) {
     let size = 0;
-    const decoder = new StringDecoder('utf8');
+    const decoder = new StringDecoder(options.encoding ?? 'utf8');
 
     child[name]!.on('data', (chunk: Buffer) => {
       if (failure) return;

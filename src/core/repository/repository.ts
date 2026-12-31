@@ -248,6 +248,7 @@ export type Run = (
     env?: NodeJS.ProcessEnv;
     signal?: AbortSignal;
     maxBuffer?: number;
+    encoding?: BufferEncoding;
     /** what stops the command on abort, timeout or overflow; SIGKILL unless given. */
     killSignal?: NodeJS.Signals;
     /**

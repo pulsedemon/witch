@@ -157,8 +157,8 @@ if (action === 'reconcile') {
   hold();
   return;
 }
-// the build and ref transaction receive SIGTERM so they can release their locks
-${stage === 'build' || stage === 'delete' || stage === 'prune' ? '' : "process.on('SIGTERM', () => {});"}
+// the build, config write and ref transaction receive SIGTERM to release their locks
+${stage === 'build' || stage === 'config' || stage === 'delete' || stage === 'prune' ? '' : "process.on('SIGTERM', () => {});"}
 if (action === 'child') {
   writeFileSync(${JSON.stringify(ready)}, JSON.stringify([process.ppid, process.pid]));
   writeFileSync(${JSON.stringify(command.path)}, '1');
