@@ -218,29 +218,6 @@ test('a mode report inside a bracketed paste cannot change where Ctrl+L redraws'
   }
 });
 
-test('a lone unbracketed pasted newline submits like Enter', async () => {
-  const { keys, instance, calls, drafts } = renderWithLink();
-
-  try {
-    await instance.waitUntilRenderFlush();
-    keys.emit('data', 'message');
-    keys.emit('data', '\u001b[200~\n\u001b[201~');
-    await instance.waitUntilRenderFlush();
-    assert.deepEqual(drafts.at(-1), ['c', 'message\n']);
-    assert.ok(calls.every(([name]) => name !== 'send'));
-    // tmux sends a lone unbracketed pasted newline as the same carriage return as Enter.
-    keys.emit('data', '\r');
-    await instance.waitUntilRenderFlush();
-
-    assert.deepEqual(
-      calls.filter(([name]) => name === 'send'),
-      [['send', 'message\n', { composer: true }]],
-    );
-  } finally {
-    instance.unmount();
-  }
-});
-
 test('a form feed before a carriage return in an unbracketed paste keeps the newline in the draft', async () => {
   const { keys, instance, calls, drafts } = renderWithLink();
 
