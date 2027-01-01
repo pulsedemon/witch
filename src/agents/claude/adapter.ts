@@ -175,7 +175,9 @@ class ClaudeSession implements AgentSession {
   );
   private readonly interruptReceipt = (turn: turns.Turn) =>
     this.runInputs.reports.interrupt(this.query, turn);
-  private readonly native = new turns.NativeRun();
+  private readonly pendingCompact = () =>
+    this.compacting ? this.compaction?.uuid : undefined;
+  private readonly native = new turns.NativeRun(this.pendingCompact);
   private compaction?: ClaudeCompaction;
   private readonly context: ClaudeContext;
   readonly restoreCompactionContext?: AgentSession['restoreCompactionContext'];
@@ -1063,12 +1065,17 @@ class ClaudeSession implements AgentSession {
   }
 
   private receive(message: SDKMessage): void {
+    const session = this.options.answer ? undefined : this.info.id;
+
+    if (!this.native.receive(this.turn, message, session)) return;
+
     this.answerUsage?.receive(message);
     this.commands.receive(message);
     this.projection.started(message);
-    this.native.receive(this.turn, message);
 
     if (this.compaction?.receive(message, this.info.id)) {
+      if (this.turn) this.native.nextBatch(this.turn, this.info.id);
+
       this.completeCompaction();
 
       return;
@@ -1113,6 +1120,9 @@ class ClaudeSession implements AgentSession {
     const { command_uuid: uuid, state } = message;
     this.projection.lifecycle(uuid, state);
 
+    if (this.turn && this.pendingCompact() === uuid && state !== 'queued')
+      this.native.acknowledge(this.turn, uuid, state);
+
     if (this.compaction?.lifecycle(uuid, state)) this.completeCompaction();
 
     this.runInputs.acknowledge(uuid, state, !this.native.running);
@@ -1132,7 +1142,6 @@ class ClaudeSession implements AgentSession {
 
   private initialized(message: SDKSystemMessage): void {
     this.reloadAbort.abort();
-    this.native.initialized(this.turn, message);
 
     this.messageLifecycle =
       message.capabilities?.includes('msg_lifecycle_v1') ?? false;

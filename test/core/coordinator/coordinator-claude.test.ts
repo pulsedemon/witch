@@ -1,5 +1,6 @@
 import { onlyMemoryArchive } from '../../fixtures/coordinator-memory.js';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
@@ -15,6 +16,7 @@ import {
   stubClaudeSideQueries,
   typedSend,
 } from '../../fixtures/claude-adapter.js';
+import { runInit } from '../../fixtures/claude-background.js';
 import {
   holdSettlement,
   notices,
@@ -840,7 +842,12 @@ for (const interrupted of [false, true]) {
           state: 'started',
         };
 
-        for (const frames of [[idle], [running, lifecycle]]) {
+        for (const frames of [
+          interrupted
+            ? [idle]
+            : [idle, await runInit(randomUUID(), [randomUUID()])],
+          [running, lifecycle, await runInit(native, [uuid])],
+        ]) {
           await f.emit(...frames);
 
           // the adapter decides completion while it handles the frames, before `emit` returns

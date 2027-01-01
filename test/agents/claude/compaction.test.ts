@@ -376,6 +376,7 @@ test('Claude compaction waits for its result and idle while preserving command r
     assert.deepEqual(await within(pending.result, 2000, 'compact idle'), {
       status: 'completed',
       text: '',
+      mixedMemory: true,
     });
 
     assert.equal(f.events.filter((e) => e.type === 'compacted').length, 1);

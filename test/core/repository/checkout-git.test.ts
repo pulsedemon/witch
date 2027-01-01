@@ -19,6 +19,7 @@ import {
   fastForward,
   gitIn,
   guardBuild,
+  read,
   reconcilePull,
   unlessExit1,
 } from '../../../src/core/repository/checkout-git.js';
@@ -90,8 +91,8 @@ test("with GIT_CONFIG redirected, git config after Git's own options reads the r
   assert.equal(await run('--namespace', 'config', 'probe'), redirected);
 });
 
-for (const mode of ['ahead', 'behind', 'annotated tag'])
-  test(`fastForward checkpoints HEAD when the base is ${mode}`, async () => {
+for (const mode of ['ahead', 'behind', 'short destination', 'annotated tag'])
+  test(`fastForward checkpoints HEAD (${mode})`, async () => {
     const { checkout, other } = await merged();
     await git(checkout, 'switch', 'main');
     let target: string;
@@ -104,7 +105,10 @@ for (const mode of ['ahead', 'behind', 'annotated tag'])
       await merge(other, 'feat/x');
       target = await git(other, 'rev-parse', 'HEAD');
 
-      if (mode === 'annotated tag') {
+      if (mode === 'short destination') {
+        const refspec = '+refs/heads/main:remotes/origin/main';
+        await git(checkout, 'config', 'remote.origin.fetch', refspec);
+      } else if (mode === 'annotated tag') {
         await git(checkout, 'fetch');
         await git(checkout, 'tag', '-a', 'release', '-m', 'release', target);
         await git(checkout, 'config', 'branch.main.remote', '.');
@@ -116,15 +120,151 @@ for (const mode of ['ahead', 'behind', 'annotated tag'])
     const progress: CheckoutProgress = {};
     assert.equal(await fastForward(gitIn(checkout), 'main', progress), true);
     assert.equal(await git(checkout, 'rev-parse', 'HEAD'), target);
+    const checkpoint = { head: target, target, done: true };
 
     // a base already ahead moves nothing, so there is no ref update to record
-    assert.deepEqual(progress, {
-      head: target,
-      target,
-      done: true,
-      ...(mode !== 'ahead' && { published: target }),
-    });
+    if (mode === 'ahead') assert.deepEqual(progress, checkpoint);
+    else assert.deepEqual(progress, { ...checkpoint, published: target });
   });
+
+for (const timing of ['fetch', 'prepared', 'remapped', 'alias', 'no-op'])
+  test(`a tracked pull preserves the checkout on retarget (${timing})`, async () => {
+    const { checkout, other, tip } = await merged();
+    const real = gitIn(checkout);
+    await real('switch', 'main');
+    const head = await real('rev-parse', 'HEAD');
+    const index = await real('ls-files', '--stage');
+    await git(other, 'push', 'origin', `${tip}:refs/heads/alternate`);
+    const noop = timing === 'no-op';
+
+    if (!noop) await merge(other, 'feat/x');
+
+    assert.notEqual(await git(other, 'rev-parse', 'HEAD'), tip);
+    const progress: CheckoutProgress = {};
+    const alias = timing === 'alias';
+    const source = alias ? 'refs/heads/origin/main' : 'refs/heads/alternate';
+
+    if (timing === 'fetch' || alias || noop) {
+      const retarget = Object.assign(async (...args: string[]) => {
+        const result = await real(...args);
+
+        if (args.includes(noop ? `${head}^{commit}` : 'fetch')) {
+          if (alias) {
+            await git(checkout, 'branch', 'origin/main', tip);
+            await real('config', 'branch.main.remote', '.');
+          }
+
+          await real('config', 'branch.main.merge', source);
+        }
+
+        return result;
+      }, real);
+
+      assert.equal(await fastForward(retarget, 'main', progress), false);
+      assert.equal(progress.target, undefined);
+    } else {
+      const remap =
+        timing === 'remapped'
+          ? 'git config remote.origin.fetch +refs/heads/alternate:refs/remotes/origin/main'
+          : '';
+
+      await writeFile(
+        join(checkout, '.git/hooks/reference-transaction'),
+        `#!/bin/sh
+set -e
+if [ "$1" = prepared ] && grep -q ' refs/heads/main$'; then
+  ${remap}
+  git config branch.main.merge ${source}
+fi
+`,
+        { mode: 0o755 },
+      );
+
+      await assert.rejects(
+        fastForward(real, 'main', progress),
+        /main changed upstream while its fast-forward was prepared/,
+      );
+    }
+
+    assert.equal(await real('config', 'branch.main.merge'), source);
+
+    if (timing === 'remapped')
+      assert.equal(
+        await real('for-each-ref', '--format=%(upstream)', 'refs/heads/main'),
+        'refs/remotes/origin/main',
+      );
+
+    if (alias) assert.equal((await read(real)).upstream, 'origin/main');
+
+    if (noop) assert.equal(await real('rev-parse', '@{upstream}'), tip);
+
+    assert.equal(await real('rev-parse', 'HEAD'), head);
+    assert.equal(await real('ls-files', '--stage'), index);
+    assert.equal(await exists(join(checkout, 'x.txt')), false);
+    assert.equal(await real('status', '--porcelain'), '');
+    assert.equal(progress.published, undefined);
+    assert.equal(progress.done, undefined);
+  });
+
+test('an unborn base is ineligible and a committed base needs a pull source', async () => {
+  const root = await scratch('witch-base-');
+  await git(root, 'init');
+  const run = gitIn(root);
+  assert.equal(await fastForward(run, 'main'), false);
+  await git(root, 'commit', '--allow-empty', '-m', 'base');
+  await assert.rejects(fastForward(run, 'main'), /main has no upstream/);
+});
+
+for (const resume of [false, true])
+  test(`a post-merge retarget preserves a ${resume ? 'resumed' : 'new'} publication`, async () => {
+    const { checkout, other } = await merged();
+    const real = gitIn(checkout);
+    await real('switch', 'main');
+    const head = await real('rev-parse', 'HEAD');
+    await merge(other, 'feat/x');
+    const target = await git(other, 'rev-parse', 'HEAD');
+    const progress: CheckoutProgress = {};
+
+    if (resume) {
+      await real('fetch');
+      await git(checkout, 'merge', '--ff-only', 'origin/main');
+
+      Object.assign(progress, {
+        phase: 'published',
+        published: target,
+        head,
+        target,
+      });
+    }
+
+    await writeFile(
+      join(checkout, '.git/hooks/post-merge'),
+      '#!/bin/sh\ngit config branch.main.merge refs/heads/alternate\n',
+      { mode: 0o755 },
+    );
+
+    assert.equal(await fastForward(real, 'main', progress), true);
+
+    assert.equal(
+      await real('config', 'branch.main.merge'),
+      'refs/heads/alternate',
+    );
+
+    assert.equal(await real('rev-parse', 'HEAD'), target);
+    assert.equal(progress.done, true);
+  });
+
+test('a missing tracking ref cannot resolve to a shadow tag or a descendant', async () => {
+  const { checkout, tip } = await merged();
+  const real = gitIn(checkout);
+  await real('switch', 'main');
+  const head = await real('rev-parse', 'HEAD');
+  await real('config', 'branch.main.merge', 'refs/heads/missing');
+  await real('tag', 'refs/remotes/origin/missing', tip);
+  await real('update-ref', 'refs/remotes/origin/missing/child', tip);
+  await assert.rejects(fastForward(real, 'main'), /did not find the exact ref/);
+  assert.equal(await real('rev-parse', 'HEAD'), head);
+});
 
 test('fastForward refuses a base committed ahead during its ancestry read', async () => {
   const { root, checkout, other } = await merged();
@@ -1123,7 +1263,8 @@ for (const cause of ['guard exit', 'caller deadline'])
 
     vi.spyOn(commands, 'runCommand').mockImplementation(
       async (command, args, options, input) => {
-        if (!input) return run(command, args, options);
+        if (!input || !args.includes('update-ref'))
+          return run(command, args, options, input);
 
         if (options.timeout === 0) {
           const output = new PassThrough();
