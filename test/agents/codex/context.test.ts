@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { writeMarker } from '../../fixtures/codex-markers.js';
 import { test } from 'vitest';
 import type { AgentEvent, AgentSession } from '../../../src/agents/types.js';
+import { Refusal } from '../../../src/errors.js';
 import {
   close,
   controlledFixture,
@@ -67,8 +68,13 @@ test('an ended Codex operation never submits compaction', async () => {
   }
 });
 
-for (const phase of ['placement', 'write guard'])
-  test(`a rejected Codex compact ${phase} leaves the request unsent`, async (t) => {
+for (const [phase, Thrown, status] of [
+  ['placement', Error, 'failed'],
+  ['placement', Refusal, 'failed'],
+  ['write guard', Error, 'failed'],
+  ['write guard', Refusal, 'interrupted'],
+] as const)
+  test(`a Codex compact ${phase} that throws ${Thrown.name} leaves the request unsent and ${status}`, async (t) => {
     const writes: string[] = [];
 
     const { session } = await fixture(undefined, {
@@ -80,7 +86,7 @@ for (const phase of ['placement', 'write guard'])
     t.onTestFinished(() => session.close());
 
     const fail = () => {
-      throw new Error(`${phase} refused`);
+      throw new Thrown(`${phase} refused`);
     };
 
     const result = await session.compact(
@@ -88,9 +94,14 @@ for (const phase of ['placement', 'write guard'])
       phase === 'write guard' ? fail : undefined,
     );
 
-    assert.equal(result.status, 'failed');
+    assert.equal(result.status, status);
     assert.equal(result.inputUnsent, true);
-    assert.equal(result.error, `${phase} refused`);
+
+    assert.equal(
+      result.error,
+      status === 'failed' ? `${phase} refused` : undefined,
+    );
+
     assert.deepEqual(writes, []);
   });
 

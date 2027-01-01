@@ -21,13 +21,13 @@ export function turnSubmission(
   ready: () => boolean,
   first: 'compact' | 'context' | 'input',
   {
-    phase,
+    guardWrite,
     submitted,
     choice,
     repairAttempt,
     beforeContext,
   }: {
-    phase?: boolean;
+    guardWrite?: boolean;
     submitted?: () => void;
     choice?: string;
     repairAttempt?: string;
@@ -41,7 +41,7 @@ export function turnSubmission(
       ? record.handoff
       : undefined;
 
-  if (!move && !choice && !phase && !repairAttempt) return {};
+  if (!move && !choice && !guardWrite && !repairAttempt) return {};
 
   const thread = session.info.id;
   let publish: Awaited<ReturnType<typeof prepareSubmission>>;
@@ -79,20 +79,16 @@ export function turnSubmission(
       return ready();
     },
     onWrite(kind) {
-      if (
-        phase &&
-        (!ready() ||
-          record.sessions[record.agent]?.id !== thread ||
-          session.info.id !== thread)
-      )
-        throw new Refusal('The task phase was superseded before delivery.');
+      const receipt = move || ((choice || repairAttempt) && kind === 'input');
 
-      if (!move && ((!choice && !repairAttempt) || kind !== 'input')) return;
+      if (!guardWrite && !receipt) return;
 
       const reference = record.sessions[record.agent];
 
       if (!ready() || reference?.id !== thread || session.info.id !== thread)
         throw new Refusal('The destination is no longer ready for input.');
+
+      if (!receipt) return;
 
       publish(kind);
 
