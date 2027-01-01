@@ -116,6 +116,188 @@ test('conversation locks carry a registration lock that a lost race releases', a
   await (await store.claim('current')).close();
 });
 
+test('a recovery claim and a record repair lock a conversation without opening a session', async () => {
+  const store = await StateStore.open(await scratch('witch-recovering-'));
+  const created = await store.create(record('created'));
+  await (await store.create(record('reopened'))).close();
+  await (await store.create(record('closed'))).close();
+  const reopened = await store.claim('reopened');
+  const sessions = async () => (await store.openSessions()).sort();
+
+  try {
+    const recovering = await store.claim('closed', 'recovery');
+
+    try {
+      assert.deepEqual(await sessions(), ['created', 'reopened']);
+
+      // coordination still finds it held by a current Witch
+      assert.deepEqual(
+        await store.openConversations(['closed']),
+        new Map([['closed', { coordinated: true }]]),
+      );
+
+      await assert.rejects(store.claim('closed'), LockedElsewhere);
+    } finally {
+      await recovering.close();
+    }
+
+    await store.repairRecord('closed', async () => {
+      assert.equal(await store.isOpen('closed'), true);
+      assert.deepEqual(await sessions(), ['created', 'reopened']);
+
+      return undefined;
+    });
+
+    // the file a recovery locked stays behind it, unlocked
+    const later = await store.claim('closed');
+
+    try {
+      assert.deepEqual(await sessions(), ['closed', 'created', 'reopened']);
+    } finally {
+      await later.close();
+    }
+  } finally {
+    await reopened.close();
+    await created.close();
+  }
+});
+
+test('sessions are read without opening the `recovering` of a closed conversation', async (t) => {
+  const store = await StateStore.open(await scratch('witch-session-scan-'));
+  const open = await store.create(record('open'));
+  t.onTestFinished(() => open.close());
+  await (await store.create(record('closed'))).close();
+  await (await store.claim('closed', 'recovery')).close();
+  // the Linux query keeps every file it opens until it has read the lock table, so a closed conversation costs it one
+  await chmod(join(store.root, 'conversations', 'closed', 'recovering'), 0);
+  assert.deepEqual(await store.openSessions(), ['open']);
+});
+
+test('session scans keep occupied slots across lock handoffs', async () => {
+  const root = await scratch('witch-recovering-probe-');
+  const ready = join(root, 'ready');
+  const store = await StateStore.open(root);
+  await (await store.create(record('closed'))).close();
+  // the probe stops only a query that reads `recovering`, which the first recovery leaves behind
+  await (await store.claim('closed', 'recovery')).close();
+
+  await writeFile(
+    join(root, 'PauseSessions.pm'),
+    `package PauseSessions;
+use Fcntl qw(LOCK_SH);
+BEGIN {
+  my $conversation = "$ENV{WITCH_LOCK_PROBE}/conversations/closed";
+  my $marked;
+  my $pause = sub {
+    open(my $ready, '>>', "$ENV{WITCH_LOCK_PROBE}/ready") or die $!;
+    print {$ready} "." or die $!;
+    close($ready) or die $!;
+    my $count = -s "$ENV{WITCH_LOCK_PROBE}/ready";
+    # a stop the test holds no gate for passes
+    open(my $gate, '<', "$ENV{WITCH_LOCK_PROBE}/gate$count") or return;
+    flock($gate, LOCK_SH) or die $!;
+  };
+  my $pauseAt = $ENV{WITCH_LOCK_PAUSE};
+  if ($^O eq 'linux') {
+    # switch after the first table read that can see the marker
+    *CORE::GLOBAL::close = sub (*) {
+      my $table = readlink('/proc/self/fd/' . fileno($_[0])) eq '/proc/locks';
+      my $result = CORE::close($_[0]);
+      if ($table && !$marked++) {
+        my @paths = map { readlink($_) // '' } glob('/proc/self/fd/*');
+        my @held = grep { m{/conversations/closed/(lock|recovering)$} } @paths;
+        die "more than one descriptor per conversation" if @held > 1;
+        $pause->() if grep { m{/recovering$} } @held;
+      }
+      return $result;
+    };
+  } else {
+    *CORE::GLOBAL::fcntl = sub (*$$) {
+      my $inode = (stat($_[0]))[1];
+      $marked ||= $inode == (stat("$conversation/recovering"))[1];
+      my $lock = $marked && $inode == (stat("$conversation/lock"))[1];
+      $pause->() if $lock && $pauseAt ne 'after';
+      my $result = CORE::fcntl($_[0], $_[1], $_[2]);
+      $pause->() if $lock && $pauseAt ne 'before';
+      return $result;
+    };
+  }
+}
+1;
+`,
+  );
+
+  const hold = async (holder?: 'recovery' | 'session') =>
+    holder && store.claim('closed', holder === 'recovery' ? holder : undefined);
+
+  // on macOS 'both' leaves the lock free only during the read. the last case changes holders on every retry.
+  const handoff = ['before', ['recovery', 'session'], ['closed']] as const;
+
+  const cases =
+    process.platform === 'linux'
+      ? [handoff]
+      : ([
+          handoff,
+          ['both', ['session', undefined, 'session'], ['closed']],
+          ['after', ['recovery', undefined], []],
+          ['before', ['session', 'recovery'], []],
+          [
+            'before',
+            ['session', 'recovery', 'session', 'recovery'],
+            ['closed'],
+          ],
+        ] as const);
+
+  for (const [pause, [first, ...later], sessions] of cases) {
+    await writeFile(ready, '');
+    let holder = await hold(first);
+
+    const gates = await Promise.all(
+      later.map((_, index) =>
+        openLocked(
+          join(root, `gate${index + 1}`),
+          constants.O_RDWR | constants.O_CREAT,
+        ),
+      ),
+    );
+
+    const release = () => Promise.all(gates.map((gate) => gate.close()));
+
+    try {
+      await preloaded(
+        root,
+        'PauseSessions',
+        async () => {
+          const [read] = await Promise.all([
+            store.openSessions(),
+            (async () => {
+              for (const [index, next] of later.entries()) {
+                await written(
+                  ready,
+                  async () => (await readFile(ready)).length > index,
+                );
+
+                await holder?.close();
+                holder = await hold(next);
+                await gates[index]!.close();
+              }
+            })().finally(release),
+          ]);
+
+          assert.deepEqual(
+            { pause, later, sessions: read },
+            { pause, later, sessions },
+          );
+        },
+        { WITCH_LOCK_PROBE: root, WITCH_LOCK_PAUSE: pause },
+      );
+    } finally {
+      await release();
+      await holder?.close();
+    }
+  }
+});
+
 test('selected records exclude unreadable conversations and an empty selection reads nothing', async () => {
   const store = await StateStore.open(await scratch('witch-selected-records-'));
   const created = await store.create(record('selected', '/selected'));
@@ -153,7 +335,7 @@ test('selected records exclude unreadable conversations and an empty selection r
   );
 });
 
-test("a legacy holder stays unregistered during a current owner's failed claim", async (t) => {
+test("a legacy holder stays unregistered and open during a current owner's failed claim", async (t) => {
   const store = await StateStore.open(await scratch('witch-legacy-race-'));
   await (await store.create(record('older'))).close();
   const path = join(store.root, 'conversations', 'older', 'lock');
@@ -164,36 +346,46 @@ test("a legacy holder stays unregistered during a current owner's failed claim",
   );
 
   t.onTestFinished(() => legacy.close());
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
   const opening = files.open;
 
-  vi.spyOn(files, 'open').mockImplementation(
-    async (...args: Parameters<typeof files.open>) => {
-      if (args[0] === path) {
-        entered.resolve();
-        await release.promise;
-      }
+  // the recovery claim holds `recovering` as well while it waits on `lock`
+  for (const mode of [undefined, 'recovery'] as const) {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
 
-      return opening(...args);
-    },
-  );
+    vi.spyOn(files, 'open').mockImplementation(
+      async (...args: Parameters<typeof files.open>) => {
+        if (args[0] === path) {
+          entered.resolve();
+          await release.promise;
+        }
 
-  syncBuiltinESMExports();
-  const claiming = assert.rejects(store.claim('older'), LockedElsewhere);
-
-  try {
-    await within(entered.promise, 5000, 'claim holding coordinated');
-
-    assert.deepEqual(
-      await store.openConversations(['older']),
-      new Map([['older', { coordinated: false }]]),
+        return opening(...args);
+      },
     );
-  } finally {
-    release.resolve();
-    vi.restoreAllMocks();
+
     syncBuiltinESMExports();
-    await claiming;
+
+    const claiming = assert.rejects(
+      store.claim('older', mode),
+      LockedElsewhere,
+    );
+
+    try {
+      await within(entered.promise, 5000, 'claim holding coordinated');
+
+      assert.deepEqual(
+        await store.openConversations(['older']),
+        new Map([['older', { coordinated: false }]]),
+      );
+
+      assert.deepEqual(await store.openSessions(), ['older']);
+    } finally {
+      release.resolve();
+      vi.restoreAllMocks();
+      syncBuiltinESMExports();
+      await claiming;
+    }
   }
 });
 

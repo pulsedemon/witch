@@ -18,6 +18,7 @@ import {
   background,
   lifecycle,
   result,
+  runInit,
   state,
 } from '../../fixtures/claude-background.js';
 
@@ -110,6 +111,25 @@ test('a session state received between turns makes subsequent results wait for i
     await f.session.close();
   }
 });
+
+for (const foreign of [true, false])
+  test(`a second batch before idle ${foreign ? 'with a foreign input' : 'without input IDs'} marks the notes mixed`, async () => {
+    const f = await background();
+
+    try {
+      await f.emit(
+        await runInit(f.session.info.id, foreign ? [randomUUID()] : []),
+        result('Follow-up.'),
+        state('idle'),
+      );
+
+      const outcome = await within(f.turn, 'second batch');
+      assert.equal(outcome.status, 'completed');
+      assert.equal(outcome.mixedMemory, true);
+    } finally {
+      await f.session.close();
+    }
+  });
 
 test('Claude Code running on its own between turns is reported until it is idle again', async () => {
   const f = await background();
@@ -547,6 +567,7 @@ for (const singular of [false, true]) {
       assert.deepEqual(await within(f.turn, 2000, 'correlated command reply'), {
         status: 'completed',
         text: 'Correlated command reply.',
+        mixedMemory: true,
       });
     } finally {
       await f.session.close();
@@ -701,6 +722,7 @@ test('each steered prompt needs its own main-session consumption evidence', asyn
     assert.deepEqual(await within(f.turn, 2000, 'both inputs'), {
       status: 'completed',
       text: 'Answer A.',
+      mixedMemory: true,
     });
 
     assert.deepEqual(
@@ -769,6 +791,7 @@ for (const singular of [false, true]) {
       assert.deepEqual(await within(f.turn, 2000, 'correlated result'), {
         status: 'completed',
         text: 'Correlated answer.',
+        mixedMemory: true,
       });
     } finally {
       await f.session.close();

@@ -3,6 +3,7 @@ import {
   archivedWorktrees,
 } from '../../fixtures/coordinator-memory.js';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
@@ -11,7 +12,12 @@ import { main } from '../../../src/memory/names.js';
 import { Workspace } from '../../../src/memory/workspace.js';
 import { NativeStopTimeout } from '../../../src/agents/shutdown.js';
 import { settleMemory } from '../../../src/core/memory-settlement.js';
-import { lifecycle, result, state } from '../../fixtures/claude-background.js';
+import {
+  lifecycle,
+  result,
+  runInit,
+  state,
+} from '../../fixtures/claude-background.js';
 import { fixture, quiescent } from '../../fixtures/coordinator.js';
 import { written } from '../../fixtures/within.js';
 import { failed, idleClaude } from '../../fixtures/idle-claude.js';
@@ -54,12 +60,12 @@ function statusReads(f: Fixture): boolean[] {
 async function turn(f: Fixture, outcome: object, during: () => Promise<void>) {
   const sent = f.coordinator.send('Next');
   await f.delivered(2, /Next/);
-  const uuid = ((await f.inputs())[1] as { uuid: string }).uuid;
+  const uuid = (await f.inputs())[1]!.uuid!;
   await during();
 
   await f.emit(
-    state('running'),
     lifecycle(uuid, 'started'),
+    state('running'),
     { ...outcome, user_message_uuids: [uuid] },
     state('idle'),
   );
@@ -79,6 +85,258 @@ const accepts = (memory: Fixture['memory'], path: string) =>
 
 const onMain = (f: Fixture, name: string) =>
   accepts(f.memory, relative(f.workspace.root, join(f.notes, name)));
+
+for (const spanning of [false, true])
+  test(`a run ending ${spanning ? 'after' : 'before'} setup returns ${spanning ? 'blocks' : 'allows'} the completed save`, async (context) => {
+    const f = await idleClaude(context);
+    const begin = f.workspace.begin.bind(f.workspace);
+    const idle = () => f.emit(result('Done.'), state('idle'));
+
+    vi.spyOn(f.workspace, 'begin').mockImplementationOnce(async (...args) => {
+      assert.equal(f.settling(), true);
+      await f.emit(state('running'));
+
+      if (!spanning) await idle();
+
+      const baseline = await begin(...args);
+
+      if (spanning) {
+        const files = f.coordinator['files']!;
+        const save = files.save.bind(files);
+
+        vi.spyOn(files, 'save').mockImplementationOnce(async (...args) => {
+          assert.equal(f.settling(), false);
+          await idle();
+
+          return save(...args);
+        });
+      }
+
+      return baseline;
+    });
+
+    await turn(f, result('Answer.'), () => note(f, 'own.md', 'owned'));
+    assert.equal(await onMain(f, 'own.md'), !spanning);
+  });
+
+for (const owned of [false, true])
+  test(`a steer ${owned ? 'starting' : 'folded into'} the next batch before idle ${owned ? 'publishes' : 'archives'} its notes`, async (context) => {
+    const f = await idleClaude(context);
+    const sent = f.coordinator.send('Next');
+    await f.delivered(2, /Next/);
+    const first = (await f.inputs())[1]!.uuid!;
+
+    await f.emit(
+      lifecycle(first, 'started'),
+      state('running'),
+      result('Answer.', [first]),
+    );
+
+    const session = f.coordinator['link'].session!;
+    const id = session.info.id;
+    assert.equal(await session.steer('Follow'), true);
+    await f.delivered(3, /Follow/);
+    const uuid = (await f.inputs())[2]!.uuid!;
+    const started = lifecycle(uuid, 'started');
+    const init = await runInit(id, owned ? [uuid] : []);
+
+    if (owned) {
+      const other = randomUUID();
+      const input = randomUUID();
+
+      await f.emit(
+        {
+          type: 'assistant',
+          parent_tool_use_id: 'helper',
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: 'Helper.' }],
+          },
+        },
+        await runInit(other, [input]),
+        { ...result('Other.', [input]), session_id: other },
+      );
+
+      assert.equal(session.info.id, id);
+      await f.emit(started, init);
+    } else await f.emit(init, started);
+
+    await note(f, 'steer.md', 'notes');
+    await f.emit(result('Followed.', [uuid]), state('idle'));
+    await sent;
+    assert.equal(await onMain(f, 'steer.md'), owned);
+
+    if (!owned) {
+      const archive = await onlyMemoryArchive(f.workspace);
+
+      assert.equal(
+        await readFile(
+          join(archive, relative(f.workspace.root, f.notes), 'steer.md'),
+          'utf8',
+        ),
+        'notes',
+      );
+    }
+  });
+
+for (const timing of ['before', 'during', 'after'] as const)
+  test(`a run starting ${timing} capture ${timing === 'after' ? 'leaves the captured notes publishable' : 'prevents a turn commit'}`, async (context) => {
+    const f = await idleClaude(context);
+    const before = await f.published();
+    const capture = f.workspace.capture.bind(f.workspace);
+
+    const overlap = async () => {
+      await f.emit(state('running'));
+      await note(f, 'run.md', 'independent');
+      await f.emit(result('Done.'), state('idle'));
+    };
+
+    vi.spyOn(f.workspace, 'capture').mockImplementationOnce(async (...args) => {
+      if (timing === 'before') await overlap();
+
+      if (timing === 'during') {
+        const dirty = f.workspace.isDirty.bind(f.workspace);
+
+        vi.spyOn(f.workspace, 'isDirty').mockImplementationOnce(async () => {
+          await overlap();
+
+          return dirty();
+        });
+      }
+
+      const tree = await capture(...args);
+
+      if (timing === 'after') await overlap();
+
+      return tree;
+    });
+
+    await turn(f, result('Next answer.'), () => note(f, 'turn.md', 'original'));
+    assert.equal(await onMain(f, 'run.md'), false);
+    const archive = await onlyMemoryArchive(f.workspace);
+    const project = relative(f.workspace.root, f.notes);
+
+    assert.equal(
+      await readFile(join(archive, project, 'run.md'), 'utf8'),
+      'independent',
+    );
+
+    if (timing === 'after') {
+      assert.equal(
+        await f.memory.read(main, join(project, 'turn.md')),
+        'original',
+      );
+    } else {
+      assert.equal(await f.published(), before);
+      assert.equal(await f.workspace.revision(), before);
+
+      assert.equal(
+        await readFile(join(archive, project, 'turn.md'), 'utf8'),
+        'original',
+      );
+    }
+  });
+
+test('a result naming a foreign input leaves completed notes in the archive', async (context) => {
+  const f = await idleClaude(context);
+  const before = await f.published();
+  const sent = f.coordinator.send('Next');
+  await f.delivered(2, /Next/);
+  const uuid = (await f.inputs())[1]!.uuid!;
+  await note(f, 'mixed.md', 'mixed');
+
+  await f.emit(
+    lifecycle(uuid, 'started'),
+    state('running'),
+    result('Done.', [uuid, randomUUID()]),
+    state('idle'),
+  );
+
+  await sent;
+  assert.equal(await f.published(), before);
+  const archive = await onlyMemoryArchive(f.workspace);
+
+  assert.equal(
+    await readFile(
+      join(archive, relative(f.workspace.root, f.notes), 'mixed.md'),
+      'utf8',
+    ),
+    'mixed',
+  );
+});
+
+for (const busy of [false, true])
+  test(`Claude compaction ${busy ? 'after a reply before idle' : 'from idle'} keeps owned notes publishable`, async (context) => {
+    const f = await idleClaude(context);
+    const sent = busy ? f.coordinator.send('Next') : undefined;
+
+    if (busy) {
+      await f.delivered(2, /Next/);
+      const uuid = (await f.inputs())[1]!.uuid!;
+
+      await f.emit(
+        lifecycle(uuid, 'started'),
+        state('running'),
+        result('Answer.', [uuid]),
+      );
+    }
+
+    const compact = f.coordinator.compact();
+    await f.delivered(busy ? 3 : 2, /^\/compact$/);
+    const input = (await f.inputs()).at(-1)!;
+    const uuid = input.uuid!;
+    await note(f, 'compact.md', 'owned');
+
+    await f.emit(
+      ...(busy ? [] : [state('running')]),
+      lifecycle(uuid, 'queued'),
+      lifecycle(uuid, 'started'),
+      await runInit(input.session_id!, [uuid]),
+      {
+        type: 'system',
+        subtype: 'compact_boundary',
+        compact_metadata: {
+          trigger: 'manual',
+          pre_tokens: 1000,
+          post_tokens: 100,
+        },
+      },
+      { ...result('', [uuid]), local_command: 'compact', num_turns: 0 },
+      lifecycle(uuid, 'completed'),
+      state('idle'),
+    );
+
+    await sent;
+    assert.equal(await compact, true);
+    assert.equal(await onMain(f, 'compact.md'), true);
+  });
+
+test('a live brew and a finished familiar leave completed turn notes publishable', async (t) => {
+  const f = await fixture();
+  t.onTestFinished(() => f.coordinator.close());
+  const { options } = f.a.sessions.at(-1)!;
+
+  options.onEvent({
+    type: 'command',
+    command: {
+      id: 'watch',
+      description: 'watch',
+      startedAt: 0,
+      status: 'running',
+    },
+  });
+
+  f.a.onSend = async () => {
+    for (const status of ['running', 'completed'] as const)
+      options.onEvent({
+        type: 'subagent',
+        subagent: { id: 'helper', name: 'helper', kind: 'worker', status },
+      });
+  };
+
+  await f.coordinator.send('remember-port');
+  assert.equal(await f.memory.read(main, await f.note()), 'Use port 4567.');
+});
 
 test("a completed turn's notes stay unread and off main while a run Claude Code started is active, and publish when it ends", async (context) => {
   const f = await idleClaude(context);

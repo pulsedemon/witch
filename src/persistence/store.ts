@@ -31,7 +31,7 @@ import { mapper, newestMoveTime, readLedger } from './directories.js';
 import { within } from '../paths.js';
 import { gone, replaceFile, unlessGone, writeJson } from './json.js';
 import { nativeProcessKeys, stopLeftProcesses } from './process.js';
-import { lockedFiles, tryOpenLocked } from './lock.js';
+import { bracketedLocks, lockedFiles, tryOpenLocked } from './lock.js';
 
 const promptSchema = z.object({ cwd: z.string(), text: z.string() });
 const promptsFile = 'prompts.jsonl';
@@ -141,26 +141,36 @@ async function tryLock(file: string, shared = false): Promise<FileHandle> {
   return handle;
 }
 
-/** current Witches serialize on `coordinated`; the shared conversation lock excludes legacy owners and identifies current ones. */
-async function hold(directory: string): Promise<() => Promise<void>> {
-  const coordinated = await tryLock(join(directory, 'coordinated'));
-  let lock: FileHandle;
+/**
+ * current Witches serialize on `coordinated`; the shared conversation lock excludes legacy owners and identifies
+ * current ones. a hold that leaves the conversation closed also takes `recovering`, which `openSessions` reads.
+ */
+async function hold(
+  directory: string,
+  mode?: 'recovery',
+): Promise<() => Promise<void>> {
+  const held: FileHandle[] = [];
+
+  // the last lock taken leaves first, and each leaves even when another's close fails
+  const release = () =>
+    held.reduceRight(
+      (closed, handle) => closed.finally(() => handle.close()),
+      Promise.resolve(),
+    );
 
   try {
-    lock = await tryLock(join(directory, 'lock'), true);
+    held.push(await tryLock(join(directory, 'coordinated')));
+
+    if (mode) held.push(await tryLock(join(directory, 'recovering')));
+
+    held.push(await tryLock(join(directory, 'lock'), true));
   } catch (error) {
-    await coordinated.close();
+    await release();
 
     throw error;
   }
 
-  return async () => {
-    try {
-      await lock.close();
-    } finally {
-      await coordinated.close();
-    }
-  };
+  return release;
 }
 
 async function readRecord(directory: string): Promise<ConversationRecord> {
@@ -433,7 +443,7 @@ export class StateStore {
     ) => Promise<Record<string, unknown> | undefined>,
   ): Promise<'repaired' | 'unchanged'> {
     const directory = this.directory(id);
-    const unlock = await hold(directory);
+    const unlock = await hold(directory, 'recovery');
 
     try {
       const file = recordPath(directory);
@@ -489,9 +499,10 @@ export class StateStore {
     return files;
   }
 
+  /** `recovery` settles a conversation that stays closed, so `openSessions` leaves it out. */
   async claim(id: string, mode?: 'recovery'): Promise<ConversationStore> {
     const directory = this.directory(id);
-    const unlock = await hold(directory);
+    const unlock = await hold(directory, mode);
 
     try {
       // a recovery save must not make an older queue or draft the next --continue target.
@@ -559,6 +570,41 @@ export class StateStore {
     }
 
     return open;
+  }
+
+  /**
+   * the conversations a Witch has open: the locked ones, without any a Witch holds only to recover or repair. one whose
+   * holder keeps changing as it is read counts as open, and so can a recovery that begins and ends within one query.
+   */
+  async openSessions(): Promise<string[]> {
+    const lock = (id: string) => join(this.directory(id), 'lock');
+    const recovering = (id: string) => join(this.directory(id), 'recovering');
+    const sessions: string[] = [];
+    // only the locked ones get `recovering` read, since the Linux query holds every file it reads open at once
+    let unsettled = [...(await this.openConversations()).keys()];
+
+    for (let read = 0; unsettled.length && read < 3; read++) {
+      const states = await bracketedLocks(
+        unsettled.map((id) => ({ marker: recovering(id), lock: lock(id) })),
+      );
+
+      const changed: string[] = [];
+
+      for (const [index, id] of unsettled.entries()) {
+        const [before, mode, after] = states[index]!;
+
+        // a legacy owner's lock is exclusive, and a claim it refuses holds `recovering` while it fails
+        // keep the initial sighting across a gap between sessions. only a retry has already seen a recovery marker.
+        if (mode === 'exclusive' || (!before && !after && (mode || read === 0)))
+          sessions.push(id);
+        // `recovering` held on one side only: a holder came or went, so the lock read can't say whose lock it saw
+        else if (before !== after) changed.push(id);
+      }
+
+      unsettled = changed;
+    }
+
+    return [...sessions, ...unsettled];
   }
 
   private directory(id: string): string {

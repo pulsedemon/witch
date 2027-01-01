@@ -315,10 +315,7 @@ export function memoryArchiveNotices(
 
     try {
       // reclaim an inactive source so two launchers cannot announce the same archive.
-      const files = await inactive?.claim(
-        workspace.id,
-        opening ? 'recovery' : undefined,
-      );
+      const files = await inactive?.claim(workspace.id, 'recovery');
 
       try {
         return await display(workspace, opening);

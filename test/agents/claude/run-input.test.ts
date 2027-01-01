@@ -6,7 +6,7 @@ import type { AgentEvent, AgentSession } from '../../../src/agents/types.js';
 import type { SessionLink } from '../../../src/core/session-link.js';
 import { RunInputs } from '../../../src/agents/claude/run-inputs.js';
 import { fixture, frameWriter } from '../../fixtures/claude-adapter.js';
-import { settled, until, within } from '../../fixtures/within.js';
+import { settled, within, written } from '../../fixtures/within.js';
 import {
   background,
   lifecycle,
@@ -31,6 +31,23 @@ const rejection = {
   },
 };
 
+async function inputUuid(
+  f: Awaited<ReturnType<typeof background>>,
+  text: string,
+) {
+  let uuid: string | undefined;
+
+  await written(join(f.cwd, 'inputs.jsonl'), async () => {
+    uuid = (await f.inputs()).find(
+      (input) => input.message.content === text,
+    )?.uuid;
+
+    return !!uuid;
+  });
+
+  return uuid!;
+}
+
 /** the CLI reads stdin in order, so once it logs input pushed now, it has read any interrupt Witch sent before it. */
 async function assertNoInterrupt(
   f: Awaited<ReturnType<typeof background>>,
@@ -38,11 +55,7 @@ async function assertNoInterrupt(
 ) {
   // a turn's input goes on the same stdin, and a run that ran out of usage takes no more run input
   void f.session.send(text);
-
-  await until('later input', async () =>
-    (await f.inputs()).some((input) => input.message.content === text),
-  );
-
+  await inputUuid(f, text);
   assert.equal(existsSync(join(f.cwd, 'interrupts.log')), false);
 }
 
@@ -59,13 +72,7 @@ async function running({ automatic = false } = {}) {
 
     if (automatic) {
       const turn = f.session.send('Review feedback.', { purpose: 'pr-review' });
-
-      await until(
-        'automatic input',
-        async () => (await f.inputs()).length === 2,
-      );
-
-      const uuid = (await f.inputs())[1]!.uuid!;
+      const uuid = (await f.child.inputs(2))[1]!.uuid!;
       await f.emit(result('Reviewed.', [uuid]), state('idle'));
       await within(turn, 2000, 'automatic turn');
     }
@@ -81,15 +88,7 @@ async function running({ automatic = false } = {}) {
   const push = async (text: string, options?: { contextOnly?: true }) => {
     const outcome = f.session.steerRun!(text, options);
     assert.ok(outcome, `${text} refused`);
-    let uuid = '';
-
-    await until('run input', async () => {
-      uuid =
-        (await f.inputs()).find((input) => input.message.content === text)
-          ?.uuid ?? '';
-
-      return !!uuid;
-    });
+    const uuid = await inputUuid(f, text);
 
     return { outcome, uuid };
   };
@@ -374,16 +373,7 @@ test('a turn the exhausted listener opens is left to its own result', async () =
     await f.push('Keep going.');
     await f.emit(rejection, failed());
     assert.ok(opened, 'exhausted reached the listener');
-    let uuid = '';
-
-    await until('opened input', async () => {
-      uuid =
-        (await f.inputs()).find(
-          (input) => input.message.content === 'After the limit.',
-        )?.uuid ?? '';
-
-      return !!uuid;
-    });
+    const uuid = await inputUuid(f, 'After the limit.');
 
     await f.emit(
       lifecycle(uuid, 'started'),
@@ -409,17 +399,7 @@ test('a result naming only run input leaves a turn opened after idle to its own 
     const steered = await f.push('Steered.');
     await f.emit(lifecycle(steered.uuid, 'queued'), state('idle'));
     const turn = f.session.send('Witch turn.');
-    let uuid = '';
-
-    await until('turn input', async () => {
-      uuid =
-        (await f.inputs()).find(
-          (input) => input.message.content === 'Witch turn.',
-        )?.uuid ?? '';
-
-      return !!uuid;
-    });
-
+    const uuid = await inputUuid(f, 'Witch turn.');
     const turnSettled = settled(turn);
 
     await f.emit(
@@ -446,6 +426,7 @@ test('a result naming only run input leaves a turn opened after idle to its own 
     assert.deepEqual(await within(turn, 2000, 'turn'), {
       status: 'completed',
       text: 'Turn reply.',
+      mixedMemory: true,
     });
   } finally {
     await f.session.close();
@@ -459,16 +440,7 @@ test('a result naming both run input and the turn answers each', async () => {
     const steered = await f.push('Steered.');
     await f.emit(lifecycle(steered.uuid, 'queued'), state('idle'));
     const turn = f.session.send('Witch turn.');
-    let uuid = '';
-
-    await until('turn input', async () => {
-      uuid =
-        (await f.inputs()).find(
-          (input) => input.message.content === 'Witch turn.',
-        )?.uuid ?? '';
-
-      return !!uuid;
-    });
+    const uuid = await inputUuid(f, 'Witch turn.');
 
     await f.emit(
       state('running'),
@@ -486,6 +458,7 @@ test('a result naming both run input and the turn answers each', async () => {
     assert.deepEqual(await within(turn, 2000, 'turn'), {
       status: 'completed',
       text: 'Both.',
+      mixedMemory: true,
     });
   } finally {
     await f.session.close();
@@ -538,11 +511,7 @@ test('a native exit after a rejection confirms exhaustion for unresolved input a
     await f.emit(rejection);
     assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 0);
     f.child.kill();
-
-    await until('native closure', () =>
-      f.events.some((event) => event.type === 'closed'),
-    );
-
+    await f.received((event) => event.type === 'closed');
     assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 1);
   } finally {
     await f.session.close();
@@ -607,23 +576,12 @@ test('a usage rejection naming the input after an automatic turn confirms exhaus
       purpose: 'pr-review',
     });
 
-    await until('automatic input', async () => (await f.inputs()).length === 2);
-    const uuid = (await f.inputs())[1]!.uuid!;
+    const uuid = (await f.child.inputs(2))[1]!.uuid!;
     await f.emit(result('Reviewed.', [uuid]), state('idle'));
     await within(automatic, 2000, 'automatic turn');
     await f.emit(state('running'));
     const outcome = f.session.steerRun!('Keep going.')!;
-    let steered = '';
-
-    await until('run input', async () => {
-      steered =
-        (await f.inputs()).find(
-          (input) => input.message.content === 'Keep going.',
-        )?.uuid ?? '';
-
-      return !!steered;
-    });
-
+    const steered = await inputUuid(f, 'Keep going.');
     await f.emit(lifecycle(steered, 'started'), rejection, failed([steered]));
 
     assert.deepEqual(await within(outcome, 2000, 'outcome'), {
@@ -742,31 +700,20 @@ test('a rejection while a turn is open neither confirms exhaustion for the input
       purpose: 'pr-review',
     });
 
-    await until('automatic input', async () => (await f.inputs()).length === 2);
-    const uuid = (await f.inputs())[1]!.uuid!;
+    const uuid = (await f.child.inputs(2))[1]!.uuid!;
     await f.emit(result('Reviewed.', [uuid]), state('idle'));
     await within(automatic, 2000, 'automatic turn');
     await f.emit(state('running'));
     const steered = f.session.steerRun!('Keep going.')!;
     const isSettled = settled(steered);
     const next = f.session.send('Next.', { purpose: 'pr-review' });
-    await until('next input', async () => (await f.inputs()).length === 4);
-    const nextUuid = (await f.inputs())[3]!.uuid!;
+    const nextUuid = (await f.child.inputs(4))[3]!.uuid!;
     await f.emit(rejection, failed());
     assert.equal(f.events.filter((e) => e.type === 'exhausted').length, 0);
     assert.equal(isSettled(), false);
     // the turn's own steer goes on the same stdin after any interrupt Witch sent
     assert.equal(await f.session.steer('Marker.'), true);
-    let marker = '';
-
-    await until('marker input', async () => {
-      marker =
-        (await f.inputs()).find((input) => input.message.content === 'Marker.')
-          ?.uuid ?? '';
-
-      return !!marker;
-    });
-
+    const marker = await inputUuid(f, 'Marker.');
     assert.equal(existsSync(join(f.cwd, 'interrupts.log')), false);
 
     await f.emit(
@@ -855,8 +802,7 @@ test("context-only input alone doesn't make a rejection after an automatic turn 
       purpose: 'pr-review',
     });
 
-    await until('automatic input', async () => (await f.inputs()).length === 2);
-    const uuid = (await f.inputs())[1]!.uuid!;
+    const uuid = (await f.child.inputs(2))[1]!.uuid!;
     await f.emit(result('Reviewed.', [uuid]), state('idle'));
     await within(automatic, 2000, 'automatic turn');
     await f.emit(state('running'));
@@ -1159,10 +1105,7 @@ test("a throwing exhausted listener at native exit joins the session's exit noti
     assert.ok(f.session.steerRun!('Keep going.'));
     await f.emit(rejection);
     f.child.kill();
-
-    await until('native closure', () =>
-      f.events.some((event) => event.type === 'closed'),
-    );
+    await f.received((event) => event.type === 'closed');
 
     assert.ok(
       f.events.some(
@@ -1252,16 +1195,7 @@ test("run input's success clears an earlier rejection for a turn opened after id
     const steered = await f.push('Steered.');
     await f.emit(lifecycle(steered.uuid, 'queued'), rejection, state('idle'));
     const turn = f.session.send('Witch turn.');
-    let uuid = '';
-
-    await until('turn input', async () => {
-      uuid =
-        (await f.inputs()).find(
-          (input) => input.message.content === 'Witch turn.',
-        )?.uuid ?? '';
-
-      return !!uuid;
-    });
+    const uuid = await inputUuid(f, 'Witch turn.');
 
     await f.emit(
       state('running'),
@@ -1332,7 +1266,8 @@ test('a throwing settled listener ends the session', async () => {
       )
       .catch(() => {});
 
-    await until('session closed', () => f.session.closed);
+    await f.received((event) => event.type === 'closed');
+    assert.ok(f.session.closed);
   } finally {
     await f.session.close();
   }
@@ -1433,26 +1368,23 @@ test('a workflow leaving the live set with no notification settles', async () =>
 
 test('the exhausted event at native exit finds the session closed', async () => {
   const f = await running({ automatic: true });
-  let refused: unknown;
+  const refused = Promise.withResolvers<unknown>();
 
   f.listen((event) => {
     if (event.type === 'exhausted')
-      f.session.send('After exit.').catch((error: unknown) => {
-        refused = error;
-      });
+      void f.session.send('After exit.').catch(refused.resolve);
   });
 
   try {
     assert.ok(f.session.steerRun!('Keep going.'));
     await f.emit(rejection);
     f.child.kill();
+    await f.received((event) => event.type === 'closed');
 
-    await until('native closure', () =>
-      f.events.some((event) => event.type === 'closed'),
+    assert.match(
+      String(await within(refused.promise, 'send refused')),
+      /closed/,
     );
-
-    await until('send refused', () => refused !== undefined);
-    assert.match(String(refused), /closed/);
   } finally {
     await f.session.close();
   }

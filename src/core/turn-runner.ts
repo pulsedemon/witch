@@ -119,7 +119,7 @@ interface TurnHost {
   ): Promise<{
     activity: Activity;
     scope: MemoryScope;
-    ownsWrites: () => boolean;
+    ownsWrites: (save?: 'completed') => boolean;
   }>;
 
   steerQueued(): Promise<void>;
@@ -577,11 +577,12 @@ export class TurnRunner {
 
     if (kind === 'turn') this.host.publish({ completedTurn: undefined });
 
-    const { activity, scope, ownsWrites } = await this.host.beginActivity(
+    const run = await this.host.beginActivity(
       kind === 'handoff' ? 'handoff' : 'turn',
       read,
     );
 
+    const { activity, scope } = run;
     // a spell listed after the queue took the batch has to wait for the review to finish.
     let spell = false;
 
@@ -606,7 +607,7 @@ export class TurnRunner {
         error: errorMessage(error),
       };
 
-      await this.finishActivity(activity, failed);
+      await this.finishActivity(run, failed);
 
       return failed;
     }
@@ -1279,12 +1280,9 @@ export class TurnRunner {
 
       // rollback or operation settlement must keep the notes' author until the destination is quiet.
       if (!vetoed)
-        await this.finishActivity(activity, this.compaction.failure ?? result, {
+        await this.finishActivity(run, this.compaction.failure ?? result, {
           peerAnswer: !!answer,
-          ownsWrites:
-            queued && kind === 'turn' && !this.compaction.failure
-              ? ownsWrites
-              : undefined,
+          saveRefusal: queued && kind === 'turn' && !this.compaction.failure,
           bound: bound || continues,
           shellHeld: shellHeld && !this.host.cancelled(),
           pendingReviewPrompt: reviewPrompt !== undefined && back,
@@ -1348,7 +1346,8 @@ export class TurnRunner {
       canDispatch,
     }: CompactOptions,
   ): Promise<TurnResult> {
-    const { activity, scope } = await this.host.beginActivity('turn', read);
+    const run = await this.host.beginActivity('turn', read);
+    const { activity, scope } = run;
     const manual = read === undefined;
 
     const admitted = () =>
@@ -1389,7 +1388,7 @@ export class TurnRunner {
         result.status !== 'completed' && reviewPrompt === undefined,
       );
 
-    await this.finishActivity(activity, result, {
+    await this.finishActivity(run, result, {
       bound: bound || continues,
       pendingReviewPrompt: reviewPrompt !== undefined,
     });
@@ -1420,17 +1419,17 @@ export class TurnRunner {
   }
 
   private async finishActivity(
-    activity: Activity,
+    { activity, ownsWrites }: Awaited<ReturnType<TurnHost['beginActivity']>>,
     result: TurnResult,
     {
       peerAnswer = false,
-      ownsWrites,
+      saveRefusal = false,
       bound = false,
       shellHeld = false,
       pendingReviewPrompt = false,
     }: {
       peerAnswer?: boolean;
-      ownsWrites?: () => boolean;
+      saveRefusal?: boolean;
       bound?: boolean;
       shellHeld?: boolean;
       pendingReviewPrompt?: boolean;
@@ -1460,12 +1459,12 @@ export class TurnRunner {
         activity,
         completed,
         () => this.host.acceptMemory(activity.agent),
-        result.status === 'failed' && result.exhausted && ownsWrites
-          ? {
-              ownsWrites: () =>
-                !result.mixedMemory && !result.inputUnread && ownsWrites(),
-              persist: () => this.host.save(),
-            }
+        () =>
+          !result.mixedMemory &&
+          !result.inputUnread &&
+          ownsWrites(completed ? 'completed' : undefined),
+        saveRefusal && result.status === 'failed' && result.exhausted
+          ? () => this.host.save()
           : undefined,
       );
 

@@ -1116,8 +1116,12 @@ export class Workspace {
     throw new Error('Memory publishing kept losing to other conversations');
   }
 
-  async commit(message: string, accept = () => true): Promise<void> {
-    const notes = await this.capture(accept);
+  async commit(
+    message: string,
+    accept = () => true,
+    canCapture = accept,
+  ): Promise<void> {
+    const notes = await this.capture(canCapture);
 
     if (notes) await this.commitCaptured(notes, message, accept);
   }
