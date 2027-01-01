@@ -364,26 +364,30 @@ export class Workspace {
   }
 
   /** whether the worktree holds changes, the commit HEAD names, and HEAD's commits ahead of and behind `main`, from one process. the counts are absent when git can't give them, such as on a detached HEAD. */
-  async status(): Promise<{
+  async status(mode?: 'probe'): Promise<{
     dirty: boolean;
     head: string;
     ahead?: number;
     behind?: number;
   }> {
     // the user's status.showUntrackedFiles=no would hide new notes
-    const output = await this.git([
-      // `main` as the branch's upstream has status count against it, sparing a merge-base
-      '-c',
-      `branch.${this.branch}.remote=.`,
-      '-c',
-      `branch.${this.branch}.merge=${main}`,
-      'status',
-      '--porcelain=v2',
-      '--branch',
-      '--ahead-behind',
-      '--untracked-files=normal',
-      '--ignored=matching',
-    ]);
+    const output = await this.git(
+      [
+        ...(mode === 'probe' ? ['-c', 'core.fsmonitor=false'] : []),
+        // `main` as the branch's upstream has status count against it, sparing a merge-base
+        '-c',
+        `branch.${this.branch}.remote=.`,
+        '-c',
+        `branch.${this.branch}.merge=${main}`,
+        'status',
+        '--porcelain=v2',
+        '--branch',
+        '--ahead-behind',
+        '--untracked-files=normal',
+        '--ignored=matching',
+      ],
+      mode === 'probe' ? { env: { GIT_OPTIONAL_LOCKS: '0' } } : undefined,
+    );
 
     // an upstream in the repository's config comes first and outranks the one given here
     const [, ahead, behind] =

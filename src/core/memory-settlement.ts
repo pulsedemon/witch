@@ -289,9 +289,11 @@ export function memoryArchiveNotices(
 ) {
   const shown = new Set<string>();
 
-  const display = async (workspace: Workspace) => {
+  const display = async (workspace: Workspace, opening?: () => boolean) => {
     for (const id of await pendingMemoryArchives(workspace)) {
       if (closed()) return;
+
+      if (opening?.()) return 'retry' as const;
 
       const key = `${workspace.id}/${id}`;
 
@@ -304,23 +306,28 @@ export function memoryArchiveNotices(
     }
   };
 
-  return async (workspace: Workspace, inactive?: StateStore) => {
+  return async (
+    workspace: Workspace,
+    inactive?: StateStore,
+    opening?: () => boolean,
+  ) => {
     if (closed()) return;
 
     try {
-      // the launch sweep and conversation switch release the source before its notice can be shown.
+      // reclaim an inactive source so two launchers cannot announce the same archive.
       const files = await inactive?.claim(workspace.id, 'recovery');
 
       try {
-        await display(workspace);
+        return await display(workspace, opening);
       } finally {
         await files?.close();
       }
     } catch (error) {
-      if (!(error instanceof LockedElsewhere) && !closed())
-        notice(
-          `Could not record memory archive notice: ${errorMessage(error)}`,
-        );
+      if (error instanceof LockedElsewhere || closed()) return;
+
+      if (opening) throw error;
+
+      notice(`Could not record memory archive notice: ${errorMessage(error)}`);
     }
   };
 }

@@ -20,7 +20,7 @@ import {
   type Snapshot,
 } from './snapshot.js';
 import type { AgentRegistration } from '../agents/registry.js';
-import { errorMessage, failureOf, Refusal } from '../errors.js';
+import { errorMessage, Refusal } from '../errors.js';
 import { joinStops, NativeStop, stopDeadline } from '../agents/shutdown.js';
 import type { AgentStopOptions, UserResponse } from '../agents/types.js';
 import { noticeText, type Memory, type MemoryScope } from '../memory/memory.js';
@@ -28,7 +28,11 @@ import { indexNote } from '../memory/names.js';
 import type { Workspace } from '../memory/workspace.js';
 import type { ConversationStore, StateStore } from '../persistence/store.js';
 import { ConversationOutput } from './conversation-output.js';
-import { prepareLaunch, type Launch } from './startup-recovery.js';
+import {
+  launchConversation,
+  recoverClosed,
+  type Launch,
+} from './startup-recovery.js';
 import { editInVSCode } from './editor.js';
 import { editNote, memoryView } from './memory-actions.js';
 import { NoTurnRuns } from './no-turn-runs.js';
@@ -46,7 +50,7 @@ import { installNotices } from './repository/install-refresh.js';
 import { runMergeCleanup, type MergeCleanup } from './repository/merged.js';
 import { PentacleActivity } from './pentacle-activity.js';
 import { CleanupStops, type CleanupWork } from './cleanup-stops.js';
-import { adoptionOnOpen, startActivity, type Activity } from './activity.js';
+import { startActivity, type Activity } from './activity.js';
 import type { ReviewDirectories, ReviewRequest } from './review/review-host.js';
 import type { TypedOptions } from './review/review-admission.js';
 import { FileReviews } from './review/file-reviews.js';
@@ -251,7 +255,8 @@ export class Coordinator {
     subscribe: this.subscribe,
     exhaustion: () => this.runtimes.backgroundSettled,
   });
-  private opening = false;
+  private opening?: PromiseWithResolvers<void>;
+  private recovery?: ReturnType<typeof recoverClosed>;
   private readonly cleanupStops = new CleanupStops();
   readonly installNotice = installNotices(this.notice);
   private readonly fileReviews = new FileReviews(
@@ -391,7 +396,7 @@ export class Coordinator {
         current: () => this.current(),
         files: () => this.files,
         task: () => this.task,
-        opening: () => this.opening,
+        opening: () => !!this.opening,
         stopAsked: () => this.stoppedStart === this.nativeStarts,
         replied: () => this.replied,
         userRow: this.output.userRow,
@@ -427,8 +432,25 @@ export class Coordinator {
       if (!this.snapshot.queue.length) this.delivery.drainAfter();
     });
   }
+
   async initialize(directory: string, options: Launch = {}): Promise<void> {
-    this.task = this.load(directory, options);
+    const recovery = {
+      store: this.store,
+      memory: this.memory,
+      remaining: [],
+      showArchives: this.showMemoryArchives,
+      notice: this.notice,
+    };
+
+    this.task = launchConversation(recovery, this.agents, directory, options, {
+      open: async (target) => {
+        const scope = await this.openConversation(target);
+
+        return { scope, workspace: this.workspace!, record: this.current() };
+      },
+      link: this.link,
+      settle: (report) => this.settle(report),
+    });
 
     try {
       await this.task;
@@ -436,59 +458,15 @@ export class Coordinator {
       throw this.link.shutdownError ?? this.enterError(error);
     } finally {
       this.task = undefined;
+
+      this.recovery = recoverClosed(recovery, {
+        closed: () => this.closed,
+        opened: () => !!this.record,
+        opening: () => this.opening?.promise,
+      });
+
       this.delivery.drainAfter();
     }
-  }
-  private async load(directory: string, options: Launch): Promise<void> {
-    const { moved, target, report, archives } = await prepareLaunch(
-      this.store,
-      this.memory,
-      this.agents,
-      directory,
-      options,
-    );
-
-    let scope: MemoryScope;
-
-    try {
-      scope = await this.openConversation(target);
-    } catch (error) {
-      if (report === undefined) throw error;
-
-      throw new Error(`${errorMessage(error)}\n\n${report}`, { cause: error });
-    }
-
-    if (options.timing) {
-      options.timing.mark('open');
-
-      await this.store
-        .addStartupTiming(this.current().id, options.timing.steps)
-        .catch((error: unknown) =>
-          this.notice(`Could not save startup timing: ${errorMessage(error)}`, {
-            save: false,
-          }),
-        );
-    }
-
-    const adopting = adoptionOnOpen(
-      this.workspace!,
-      scope,
-      this.current().cwd,
-      this.store.root,
-      (text) => this.notice(text, { save: false }),
-    );
-
-    const failure = await failureOf(this.link.open(scope, adopting.before));
-
-    if (this.link.shutdownError) throw this.link.shutdownError;
-
-    if (moved) this.notice(moved, { save: false });
-
-    for (const source of archives)
-      await this.showMemoryArchives(source, this.store);
-
-    const errors = [report, failure, adopting.failure].filter(Boolean);
-    await this.settle([...new Set(errors)].join('\n\n') || undefined);
   }
 
   /** claims the target first, so a failed claim leaves the current conversation untouched. a created target's id is new, so it has no memory branch to repair. */
@@ -500,10 +478,13 @@ export class Coordinator {
         'Wait for the file reviewers before changing conversations',
       );
 
-    this.opening = true;
+    this.opening = Promise.withResolvers<void>();
 
     try {
       await this.refuseQueued();
+
+      // recovery starts no claim while `opening` is set, so the claim below can only meet another instance's
+      if ('id' in target) await this.recovery?.released(target.id);
 
       const files =
         'id' in target
@@ -586,7 +567,8 @@ export class Coordinator {
 
       return scope;
     } finally {
-      this.opening = false;
+      this.opening.resolve();
+      this.opening = undefined;
       this.link.postCleanups();
     }
   }
@@ -1065,7 +1047,8 @@ export class Coordinator {
     const quiescing = this.coordination?.quiesce();
     const interrupting = this.interrupt(stop);
     this.publish({ phase: 'closing' });
-    let failure: unknown;
+    const failures: unknown[] = [];
+    const failed = (error: unknown) => void failures.push(error);
 
     try {
       try {
@@ -1084,29 +1067,39 @@ export class Coordinator {
 
         await joinStops([...stops, disconnectOnFailure]);
       } catch (error) {
-        failure = error;
+        failed(error);
       }
 
       await this.task?.catch(() => {});
       await this.delivery.drained;
       await this.link.disconnectAndPublish(stop);
     } catch (error) {
-      failure ??= error;
-    } finally {
-      try {
-        await this.accountUsage.close(stop);
-        await this.link.disconnectAndPublish(stop);
-      } finally {
-        try {
-          await this.coordination?.close(options);
-        } finally {
-          await this.link.familiarCleanup.join();
-          await this.files?.close();
-        }
-      }
+      failed(error);
     }
 
-    if (failure !== undefined) throw failure;
+    await this.accountUsage
+      .close(stop)
+      .then(() => this.link.disconnectAndPublish(stop))
+      .catch(failed);
+
+    await this.coordination?.close(options).catch(failed);
+    const unrecovered = await this.recovery?.finished;
+
+    if (unrecovered !== undefined) failed(new Error(unrecovered));
+
+    await this.link.familiarCleanup.join().catch(failed);
+    await this.files?.close().catch(failed);
+
+    if (failures.length > 1) {
+      // one cause can fail several steps, and a step joins its own failures the same way
+      const messages = failures.flatMap((error) =>
+        errorMessage(error).split('\n\n'),
+      );
+
+      throw new Error([...new Set(messages)].join('\n\n'));
+    }
+
+    if (failures.length) throw failures[0];
   }
 
   async releaseTask(): Promise<void> {
