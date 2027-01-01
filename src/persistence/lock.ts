@@ -128,12 +128,17 @@ export async function tryOpenLocked(
   );
 }
 
-/** observes kernel lock records without competing with a concurrent acquisition. */
-export async function lockedFiles(
+type LockMode = 'shared' | 'exclusive';
+
+/**
+ * each file's lock when the query reads it. the macOS query reads the files in order, so one named twice is read twice;
+ * the Linux query reads them all together.
+ */
+async function lockStates(
   files: readonly string[],
   options: { timeout?: number } = {},
-): Promise<Map<string, 'shared' | 'exclusive'>> {
-  if (!files.length) return new Map();
+): Promise<(LockMode | undefined)[]> {
+  if (!files.length) return [];
 
   const result = execute(
     '/usr/bin/perl',
@@ -162,12 +167,9 @@ export async function lockedFiles(
     )
     .parse(output);
 
-  const locked = new Map<string, 'shared' | 'exclusive'>();
-
-  for (const [index, state] of states.entries()) {
-    const file = files[index]!;
-
+  return states.map((state, index) => {
     if (state < 0) {
+      const file = files[index]!;
       const code = getSystemErrorName(state);
 
       throw Object.assign(
@@ -179,8 +181,39 @@ export async function lockedFiles(
       );
     }
 
-    if (state > 0) locked.set(file, state === 1 ? 'shared' : 'exclusive');
-  }
+    return state ? (state === 1 ? 'shared' : 'exclusive') : undefined;
+  });
+}
+
+/** observes kernel lock records without competing with a concurrent acquisition. */
+export async function lockedFiles(
+  files: readonly string[],
+  options: { timeout?: number } = {},
+): Promise<Map<string, LockMode>> {
+  const locked = new Map<string, LockMode>();
+
+  for (const [index, state] of (await lockStates(files, options)).entries())
+    if (state) locked.set(files[index]!, state);
 
   return locked;
+}
+
+/** Linux merges each query's table reads. separate queries keep the marker observations independent and open at most one file per pair at a time. */
+export async function bracketedLocks(
+  pairs: readonly { marker: string; lock: string }[],
+) {
+  if (linux) {
+    const markers = pairs.map(({ marker }) => marker);
+    const before = await lockStates(markers);
+    const modes = await lockStates(pairs.map(({ lock }) => lock));
+    const after = await lockStates(markers);
+
+    return pairs.map((_, i) => [before[i], modes[i], after[i]]);
+  }
+
+  const states = await lockStates(
+    pairs.flatMap(({ marker, lock }) => [marker, lock, marker]),
+  );
+
+  return pairs.map((_, i) => states.slice(i * 3, i * 3 + 3));
 }

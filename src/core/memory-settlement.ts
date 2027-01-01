@@ -309,7 +309,7 @@ export function memoryArchiveNotices(
 
     try {
       // the launch sweep and conversation switch release the source before its notice can be shown.
-      const files = await inactive?.claim(workspace.id);
+      const files = await inactive?.claim(workspace.id, 'recovery');
 
       try {
         await display(workspace);

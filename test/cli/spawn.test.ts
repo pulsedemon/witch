@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
   chmod,
   cp,
@@ -15,6 +17,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'vitest';
 import type { Run } from '../../src/core/repository/repository.js';
 import { identify } from '../../src/persistence/directories.js';
@@ -28,8 +31,9 @@ import {
 } from '../../src/cli/spawn.js';
 import { scratch } from '../fixtures/scratch.js';
 import { git } from '../fixtures/git.js';
+import { record } from '../fixtures/store.js';
 import { unreadable } from '../fixtures/unreadable.js';
-import { exists } from '../fixtures/within.js';
+import { exists, within } from '../fixtures/within.js';
 import { checkout, printed, recording } from '../fixtures/spawn.js';
 
 const worktrees = async (main: string) =>
@@ -1180,6 +1184,53 @@ test('an unreadable open conversation record blocks tabs and names its file', as
   }
 
   assert.deepEqual(calls, []);
+});
+
+test('a closed conversation another Witch is recovering leaves its slot free for a tab and its prompt', async (t) => {
+  const { root, main, slot } = await checkout();
+  const state = join(root, 'state');
+  const store = await StateStore.open(state);
+  const live = sessionsIn(state);
+  await spawnWorktrees(main, 1, { run: recording().run, live });
+  const session = await store.create(record('closed', slot(1)));
+  assert.equal(await live(slot(1)), true);
+  await session.close();
+
+  const recovering = spawn(
+    process.execPath,
+    [
+      '--import',
+      import.meta.resolve('tsx'),
+      fileURLToPath(new URL('../fixtures/lock.ts', import.meta.url)),
+      state,
+      'closed',
+      'recovery',
+    ],
+    { cwd: root, stdio: ['pipe', 'pipe', 'inherit'] },
+  );
+
+  const ended = once(recovering, 'close');
+
+  t.onTestFinished(async () => {
+    recovering.kill('SIGKILL');
+    await ended;
+  });
+
+  await within(once(recovering.stdout, 'data'), 5000, 'recovery claim held');
+  assert.equal(await store.isOpen('closed'), true);
+  const { run, osascriptArgs, installs } = recording();
+
+  assert.deepEqual(
+    (await spawnWorktrees(main, 1, { run, live, prompt: 'next' })).slots,
+    [{ path: slot(1), slot: true, created: false, opened: true }],
+  );
+
+  assert.deepEqual(installs(), [slot(1)]);
+
+  assert.equal(
+    (await takePrompt(slot(1), tokenOf(osascriptArgs()[0]![2]!), live))?.prompt,
+    'next',
+  );
 });
 
 test("a new worktree gets the main checkout's ignored files and directories, except what its copy would act on and the plans, and a reused one keeps its own", async () => {

@@ -382,7 +382,25 @@ test('two launchers post a pending notice once under the source claim', async ()
     await files.close();
   }
 
+  const listing: unknown[] = [];
+
+  f.hook.current = async (command, run) => {
+    if (command[0] === 'for-each-ref')
+      listing.push([
+        await f.store.isOpen(memory.id),
+        await f.store.openSessions(),
+      ]);
+
+    return run();
+  };
+
   await Promise.all([first(memory, f.store), second(memory, f.store)]);
+  f.hook.current = passThrough;
+  // the claim a launcher lists the archives under opens no session. the second lists too when the first has closed by its claim
+  assert.notEqual(listing.length, 0);
+
+  for (const observed of listing) assert.deepEqual(observed, [true, []]);
+
   assert.equal(posted.length, 1);
   assert.match(posted[0]!, /kept locally/);
   assert.deepEqual(await pendingMemoryArchives(memory), []);

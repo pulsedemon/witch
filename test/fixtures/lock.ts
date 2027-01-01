@@ -29,7 +29,11 @@ if (process.argv[4] === 'observe') {
     })();
   });
 } else {
-  const files = await store.claim(id);
+  const files = await store.claim(
+    id,
+    process.argv[4] === 'recovery' ? 'recovery' : undefined,
+  );
+
   process.stdout.write('locked\n');
 
   process.stdin.once('data', () => {
