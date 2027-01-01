@@ -1,9 +1,9 @@
 import type { AgentRegistration } from '../agents/registry.js';
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
-import { errorMessage } from '../errors.js';
+import { errorMessage, failureOf } from '../errors.js';
 import { branchOf } from '../memory/names.js';
-import type { Memory } from '../memory/memory.js';
+import type { Memory, MemoryScope } from '../memory/memory.js';
 import {
   hasMemoryArchive,
   pendingMemoryArchives,
@@ -19,35 +19,52 @@ import type {
   RecordScan,
   StateStore,
 } from '../persistence/store.js';
+import { nativeProcessKeys } from '../persistence/process.js';
 import { startupMoves } from './repository/move-repair.js';
-import { settleMemory } from './memory-settlement.js';
+import { adoptionOnOpen } from './activity.js';
+import type { SessionLink } from './session-link.js';
+import type { ConversationOutput } from './conversation-output.js';
+import {
+  settleMemory,
+  type memoryArchiveNotices,
+} from './memory-settlement.js';
 import { createConversation } from './state.js';
-import type { Conversation } from './state.js';
+import type { Conversation, ConversationRecord } from './state.js';
 import type { StartupTiming } from './startup-timing.js';
 
 export interface Launch {
   continue?: boolean;
   conversation?: string;
-  /** marks the steps up to the opened conversation, which the coordinator saves to the state root. */
+  /** marks the steps up to the opened conversation. */
   timing?: StartupTiming;
 }
 
-/**
- * everything a launch does before opening its conversation: move repair, choosing the conversation to open and
- * recovering the others, sharing one scan of the conversation records.
- */
-export async function prepareLaunch(
-  store: StateStore,
-  memory: Memory,
+interface Recovery {
+  store: StateStore;
+  memory: Memory;
+  remaining: ConversationRecord[];
+  showArchives: ReturnType<typeof memoryArchiveNotices>;
+  notice: ConversationOutput['notice'];
+}
+
+/** move repair, launch selection and recovery share one scan of the conversation records. */
+export async function launchConversation(
+  recovery: Recovery,
   agents: readonly AgentRegistration[],
   directory: string,
   { continue: resume, conversation, timing }: Launch,
-): Promise<{
-  moved: string | undefined;
-  target: { id: string } | { create: Conversation };
-  report: string | undefined;
-  archives: Workspace[];
-}> {
+  host: {
+    open(target: { id: string } | { create: Conversation }): Promise<{
+      scope: MemoryScope;
+      workspace: Workspace;
+      record: ConversationRecord;
+    }>;
+
+    link: SessionLink;
+    settle(report?: string): Promise<void>;
+  },
+): Promise<void> {
+  const { store, memory, showArchives, notice } = recovery;
   await memory.initialize();
   timing?.mark('memory');
   const cwd = await realpath(directory);
@@ -66,16 +83,55 @@ export async function prepareLaunch(
     timing?.mark('listing');
   }
 
-  const archives: Workspace[] = [];
-  const report = await recoverConversations(store, memory, scan, id, archives);
-  timing?.mark('recovery');
+  const { report, archives, remaining } = await recoverConversations(
+    store,
+    memory,
+    scan,
+    id,
+  );
 
-  return {
-    moved,
-    target: id ? { id } : { create: launchRecord(source, agents, cwd) },
-    report,
-    archives,
-  };
+  recovery.remaining = remaining;
+  timing?.mark('recovery');
+  const target = id ? { id } : { create: launchRecord(source, agents, cwd) };
+
+  const { scope, workspace, record } = await host
+    .open(target)
+    .catch((error: unknown) => {
+      if (report === undefined) throw error;
+
+      throw new Error(`${errorMessage(error)}\n\n${report}`, { cause: error });
+    });
+
+  if (timing) {
+    timing.mark('open');
+
+    await store
+      .addStartupTiming(record.id, timing.steps)
+      .catch((error: unknown) =>
+        notice(`Could not save startup timing: ${errorMessage(error)}`, {
+          save: false,
+        }),
+      );
+  }
+
+  const adopting = adoptionOnOpen(
+    workspace,
+    scope,
+    record.cwd,
+    store.root,
+    (text) => notice(text, { save: false }),
+  );
+
+  const failure = await failureOf(host.link.open(scope, adopting.before));
+
+  if (host.link.shutdownError) throw host.link.shutdownError;
+
+  if (moved) notice(moved, { save: false });
+
+  for (const source of archives) await showArchives(source, store);
+
+  const errors = [report, failure, adopting.failure].filter(Boolean);
+  await host.settle([...new Set(errors)].join('\n\n') || undefined);
 }
 
 /** a new conversation in `cwd` continues on `source`, the latest conversation, and its agent while it is installed. */
@@ -99,8 +155,9 @@ export async function recoverConversations(
   memory: Memory,
   scan: RecordScan,
   skip: string | undefined,
-  archives?: Workspace[],
-): Promise<string | undefined> {
+) {
+  const remaining: ConversationRecord[] = [];
+  const archives: Workspace[] = [];
   const ahead = new Set(await memory.unpublished());
   const scanned = new Set(scan.records.map(({ id }) => id));
   // a conversation another Witch created after the scan can already have unpublished memory
@@ -139,53 +196,174 @@ export async function recoverConversations(
   for (const record of records) {
     if (record.id === skip) continue;
 
-    let reason: string | undefined;
+    if (
+      !nativeProcessKeys.some((key) => record[key]) &&
+      !record.shell &&
+      !record.historyMove &&
+      !record.activity &&
+      !record.pendingNotes &&
+      !record.notesRun &&
+      !ahead.has(record.id)
+    ) {
+      remaining.push(record);
 
-    // close() rethrows a save failure the catch already reported
-    const problem = (error: unknown) => {
-      reason ??= errorMessage(error);
-    };
-
-    let files: ConversationStore | undefined;
-
-    try {
-      const workspace = memory.workspace(
-        join(conversationsPath(store.root), record.id),
-        record.id,
-      );
-
-      if (
-        !record.process &&
-        !record.activity &&
-        !record.pendingNotes &&
-        !record.notesRun?.refusalTree &&
-        !ahead.has(record.id) &&
-        !(await workspace.exists()) &&
-        !(await hasMemoryArchive(workspace))
-      )
-        continue;
-
-      files = await store.claim(record.id, 'recovery');
-      const before = JSON.stringify(files.record);
-      await settleMemory(workspace, false, true, files.record);
-
-      if (before !== JSON.stringify(files.record))
-        await files.save(files.record);
-
-      if (archives && (await pendingMemoryArchives(workspace)).length)
-        archives.push(workspace);
-    } catch (error) {
-      if (!(error instanceof LockedElsewhere)) problem(error);
-    } finally {
-      await files?.close().catch(problem);
+      continue;
     }
 
-    if (!reason) continue;
+    const reason = await recoverRecord(
+      store,
+      memory,
+      record,
+      async (workspace) => {
+        if ((await pendingMemoryArchives(workspace)).length)
+          archives.push(workspace);
+      },
+    );
 
-    lines.push(`- ${record.title} in ${record.cwd}: ${reason}`);
+    if (reason) lines.push(`- ${record.title} in ${record.cwd}: ${reason}`);
   }
 
-  return lines.length
+  const report = lines.length
     ? `Could not settle memory for these conversations. Witch will retry on reopen:\n${lines.join('\n')}`
     : undefined;
+
+  return { report, archives, remaining };
+}
+
+async function needsRecovery(workspace: Workspace): Promise<boolean> {
+  if (await hasMemoryArchive(workspace)) return true;
+
+  if (
+    (await pendingMemoryArchives(workspace)).length ||
+    (await workspace.refusalBase())
+  )
+    return true;
+
+  if (!(await workspace.exists())) return false;
+
+  if (await workspace.rebaseStopped()) return true;
+
+  const { dirty, ahead } = await workspace.status('probe');
+
+  return dirty || ahead !== 0;
+}
+
+const workspaceOf = (store: StateStore, memory: Memory, id: string) =>
+  memory.workspace(join(conversationsPath(store.root), id), id);
+
+async function recoverRecord(
+  store: StateStore,
+  memory: Memory,
+  record: ConversationRecord,
+  settled: (workspace: Workspace) => Promise<void>,
+): Promise<string | undefined> {
+  let files: ConversationStore | undefined;
+  let reason: string | undefined;
+
+  // close() rethrows a save failure the catch already reported
+  const problem = (error: unknown) => {
+    reason ??= errorMessage(error);
+  };
+
+  try {
+    const workspace = workspaceOf(store, memory, record.id);
+    files = await store.claim(record.id, 'recovery');
+    const before = JSON.stringify(files.record);
+    await settleMemory(workspace, false, true, files.record);
+
+    if (before !== JSON.stringify(files.record)) await files.save(files.record);
+
+    await settled(workspace);
+  } catch (error) {
+    if (!(error instanceof LockedElsewhere)) problem(error);
+  } finally {
+    await files?.close().catch(problem);
+  }
+
+  return reason;
+}
+
+/** recovers `remaining` one at a time beside the open conversation. */
+export function recoverClosed(
+  { store, memory, remaining, showArchives, notice }: Recovery,
+  host: {
+    closed(): boolean;
+
+    opened(): boolean;
+
+    opening(): Promise<void> | undefined;
+  },
+) {
+  const opening = () => !!host.opening();
+  let claimed: { id: string; released: Promise<unknown> } | undefined;
+
+  /** runs `work`, which can claim `id`, unless Witch is closing. it starts only between openings, so an opening can wait for any claim on its target. */
+  const claiming = async <T>(id: string, work: () => Promise<T>) => {
+    while (host.opening()) await host.opening();
+
+    if (host.closed()) return;
+
+    const result = work();
+    claimed = { id, released: result.catch(() => {}) };
+
+    return result;
+  };
+
+  const sweep = async () => {
+    for (const record of remaining) {
+      if (host.closed()) return;
+
+      // probed outside `claiming`, so an opening never waits for a stalled probe. only a successful one can rule out recovery without the claim
+      const needed = await needsRecovery(
+        workspaceOf(store, memory, record.id),
+      ).catch(() => true);
+
+      if (!needed) continue;
+
+      let retry: Workspace | undefined;
+
+      let reason = await claiming(record.id, () =>
+        recoverRecord(store, memory, record, async (workspace) => {
+          if (
+            host.opened() &&
+            (await showArchives(workspace, undefined, opening)) === 'retry'
+          )
+            retry = workspace;
+        }),
+      );
+
+      try {
+        while (retry) {
+          const workspace = retry;
+
+          const shown = await claiming(record.id, () =>
+            showArchives(workspace, store, opening),
+          );
+
+          if (shown !== 'retry') break;
+        }
+      } catch (error) {
+        reason ??= errorMessage(error);
+      }
+
+      if (!reason) continue;
+
+      while (host.opening()) await host.opening();
+
+      const failure = `Could not recover memory for ${record.title} (${record.id}) in ${record.cwd}: ${reason}`;
+
+      if (host.closed()) return failure;
+
+      notice(failure, { save: false, warning: true });
+    }
+  };
+
+  return {
+    /** settles once recovery stops, with the failure Witch was closing too soon to show. */
+    finished: sweep(),
+    /** settles once recovery holds no claim on `id`. */
+    released: async (id: string) => {
+      if (claimed?.id === id) await claimed.released;
+    },
+  };
 }
