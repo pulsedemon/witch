@@ -31,6 +31,7 @@ import {
 } from './branch-operations.js';
 import { fetchBranch } from './branch-fetch.js';
 import { checkoutFiles } from './checkout-recovery.js';
+import { checkoutUpstream, trackedCommit } from './checkout-upstream.js';
 import type { BaseTracking } from './head-retention.js';
 import { holdIndex } from './lock-guard.js';
 import { runCommand } from './command.js';
@@ -198,7 +199,14 @@ export async function fastForward(
   fetched?: { upstream: string; target: string },
   remote?: string | BaseTracking,
 ): Promise<boolean> {
+  const tracking = fetched ? undefined : await checkoutUpstream(git, base);
+
+  if (tracking === null) return false;
+
   const before = await read(git);
+
+  if (!fetched && !!tracking !== !!before.upstream) return false;
+
   // a base pushed by commit ID tracks nothing, so it takes the copy on the remote its caller names
   const from = before.upstream ? undefined : remote;
 
@@ -217,8 +225,13 @@ export async function fastForward(
     target = await fetchPinnedBase(git, from, base);
   else if (from) target = await fetchBranch(git, from, base);
   else {
+    if (!tracking) throw new Error(`${base} has no upstream to pull from`);
+
     await fetchRemote(git);
-    target = await commitAt(git, `${base}@{upstream}^{commit}`);
+
+    if ((await checkoutUpstream(git, base)) !== tracking) return false;
+
+    target = await trackedCommit(git, tracking);
   }
 
   const head = before.commit;
@@ -238,6 +251,14 @@ export async function fastForward(
     (await matches(expected)) && (await clearToMerge(git, !!fetched));
 
   if (!(await ready())) return false;
+
+  // a no-op skips the publication checks. a pending post-merge hook may retarget the completed pull.
+  if (
+    tracking &&
+    next === head &&
+    (await checkoutUpstream(git, base)) !== tracking
+  )
+    return false;
 
   if (progress.phase === 'published') {
     if (head !== progress.target) return false;
@@ -260,7 +281,7 @@ export async function fastForward(
       next,
       progress,
       ready,
-      from !== undefined,
+      tracking,
     ))
   )
     return false;
@@ -721,7 +742,7 @@ async function advanceCheckout(
   next: string,
   progress: CheckoutProgress,
   matches: () => Promise<boolean>,
-  untracked: boolean,
+  tracking: string | undefined,
 ): Promise<boolean> {
   for (const commit of [head, target]) checkObjectId(commit);
 
@@ -810,6 +831,12 @@ async function advanceCheckout(
         if (moving) {
           if (!(await matches())) return false;
 
+          if (
+            tracking &&
+            (await checkoutUpstream(git, base, signal)) !== tracking
+          )
+            return false;
+
           await recovery!.apply(signal);
           const ready = join(directory, 'ready');
           signal.throwIfAborted();
@@ -819,16 +846,13 @@ async function advanceCheckout(
           replaced = true;
           signal.throwIfAborted();
           await notify(gitIn(git.cwd, signal), 'prepared');
-          // a target chosen without an upstream can't publish once the hook sets one
-          const ref = `refs/heads/${base}`;
-          const runner = gitIn(git.cwd, signal, undefined, git.env);
 
           if (
-            untracked &&
-            (await runner('for-each-ref', '--format=%(upstream)', '--', ref))
+            tracking !== undefined &&
+            (await checkoutUpstream(git, base, signal)) !== tracking
           )
             throw new Error(
-              `${base} gained an upstream while its fast-forward was prepared`,
+              `${base} ${tracking ? 'changed upstream' : 'gained an upstream'} while its fast-forward was prepared`,
             );
         }
 

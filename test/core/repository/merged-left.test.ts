@@ -1334,14 +1334,13 @@ for (const back of [false, true])
 
     const cleanup = withGit(
       root,
-      ['rev-parse'],
-      `
-if (args[0] === 'rev-parse' && args.at(-1).includes('@{upstream}')) {
+      ['--format=%(refname)%00%(objectname)'],
+      `if (args.includes('--stdin')) {
   if (run(['switch', 'feat/y'], 'pipe').status) process.exit(1);
   writeFileSync(${JSON.stringify(switched)}, '');
   ${
     back
-      ? `const result = run(args, 'pipe');
+      ? `const result = run(args, ['inherit', 'pipe', 'pipe']);
   run(['switch', 'main'], 'pipe');
   process.stdout.write(result.stdout);
   process.stderr.write(result.stderr);
