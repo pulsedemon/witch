@@ -5,6 +5,14 @@ import { test, vi } from 'vitest';
 import * as commands from '../../../src/core/repository/command.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
+import {
+  intentPath,
+  lockUpstreamObservation,
+  upstreamObservation,
+  UpstreamObservations,
+  upstreamUnseen,
+} from '../../../src/core/repository/upstream-observation.js';
+import * as observationModule from '../../../src/core/repository/upstream-observation.js';
 import { quote } from '../../../src/shell.js';
 import { git, identity } from '../../fixtures/git.js';
 import {
@@ -20,6 +28,7 @@ import {
   write,
 } from '../../fixtures/merged.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
+import { repositoryRead } from '../../fixtures/repository.js';
 import { exists, within } from '../../fixtures/within.js';
 
 configureGitEnvironment();
@@ -118,6 +127,19 @@ async function cleanSibling(
   assert.ok(!(await branches(checkout)).includes(branch));
 
   return result.text;
+}
+
+const observation = ({ checkout, tip }: Registered) =>
+  upstreamObservation(join(checkout, '.git'), request(tip))!;
+
+async function keepsBranch(
+  { checkout, tip, plan }: Registered,
+  result: Awaited<ReturnType<typeof cleanUpMerge>>,
+) {
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.equal(await readFile(plan, 'utf8'), 'git switch -c feat/x\n');
 }
 
 async function replaceAtTip({ checkout, tip }: Registered) {
@@ -1163,4 +1185,89 @@ test('a remote that clears an inherited URL before setting its own is fetched by
     await git(checkout, 'rev-parse', 'main'),
     await git(origin, 'rev-parse', 'main'),
   );
+});
+
+test.for(['feat/x', 'main'])(
+  'an upstream observed while the worker prepares config leaves the branch untracked when the retry runs on %s',
+  async (current) => {
+    const state = await registered();
+    const { root, checkout } = state;
+    const progress = opened();
+    const intent = intentPath(observation(state));
+
+    const interrupted = await withGit(
+      root,
+      ['--file'],
+      `if (args.includes('branch.feat/x.merge'))
+  require('node:fs').mkdirSync(${JSON.stringify(intent)});`,
+      () => attempt(state, progress),
+    );
+
+    assert.equal(interrupted, 'retry');
+    await git(checkout, 'switch', current);
+    const resumed = await attempt(state, progress);
+    assert.ok(typeof resumed === 'object' && !resumed.cleaned);
+
+    assert.equal(
+      resumed.text,
+      '#7 merged, but an upstream was observed on feat/x, so it stays.',
+    );
+
+    await assert.rejects(settings(checkout), { code: 1 });
+    await git(checkout, 'switch', 'feat/x');
+    // restarted with the pr still registered
+    await keepsBranch(state, await attempt(state, opened()));
+    await assert.rejects(settings(checkout), { code: 1 });
+  },
+);
+
+test('a pending observation the worker cannot look up declines the write', async (t) => {
+  const state = await registered();
+  const { checkout } = state;
+  const progress = opened();
+
+  // a path through a file fails the lookup with something other than a missing entry
+  const spy = vi
+    .spyOn(observationModule, 'intentPath')
+    .mockReturnValue(join(checkout, '.git', 'HEAD', 'pending'));
+
+  t.onTestFinished(() => spy.mockRestore());
+  assert.equal(await attempt(state, progress), 'retry');
+  assert.equal(progress.unconfirmed, undefined);
+  await assert.rejects(settings(checkout), { code: 1 });
+});
+
+test('an observer that cannot write its marker holds the existing lock until it can', async (t) => {
+  if (process.getuid?.() === 0) t.skip('root writes a read-only directory');
+
+  const state = await registered();
+  const { checkout, tip } = state;
+  const progress = opened();
+  const marker = observation(state);
+  const common = join(checkout, '.git');
+  // another Witch in the same checkout, which saw the upstream beside the open pr
+  const peer = new UpstreamObservations(checkout, commands.runCommand);
+  const open = { ...request(tip), state: 'OPEN' as const };
+  const status = repositoryRead({ commit: tip });
+  await (await lockUpstreamObservation(marker))!.close();
+  await peer.sample({ ...status, upstream: 'origin/feat/x' }, 1, open);
+  await chmod(common, 0o555);
+
+  try {
+    await peer.record(open, 1, status);
+  } finally {
+    await chmod(common, 0o755);
+  }
+
+  assert.ok(upstreamUnseen(marker));
+  assert.equal(await attempt(state, progress), undefined);
+
+  assert.equal(
+    progress.deferred,
+    'upstream observation is pending or unavailable',
+  );
+
+  assert.deepEqual(await peer.finish(), []);
+  await keepsBranch(state, await attempt(state, progress));
+  await assert.rejects(settings(checkout), { code: 1 });
 });

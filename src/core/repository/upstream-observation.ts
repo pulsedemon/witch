@@ -18,7 +18,8 @@ export function upstreamObservation(directory: string, request: PullRequest) {
     );
 }
 
-const intentPath = (marker: string) => marker + '.pending';
+/** made without the lock, so it can appear while a fallback holds one. */
+export const intentPath = (marker: string) => marker + '.pending';
 
 function absent(path: string): boolean {
   try {
@@ -180,8 +181,13 @@ export class UpstreamObservations {
       for (const [identity, pending] of this.pending) {
         try {
           const intent = intentPath(pending.marker);
-          await mark(intent);
-          pending.lock ??= await lockUpstreamObservation(pending.marker);
+
+          try {
+            await mark(intent);
+          } finally {
+            // a full disk can still lock an existing file, which stops a fallback until a retry can write
+            pending.lock ??= await lockUpstreamObservation(pending.marker);
+          }
 
           if (!pending.lock) continue;
 

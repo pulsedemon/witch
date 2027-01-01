@@ -33,6 +33,15 @@ async function config(...args) {
 }
 
 const bytes = value => Buffer.from(value).toString('latin1');
+// a failed lookup declines. throwing would leave the write unconfirmed, though nothing was renamed
+const observed = path => {
+  try {
+    fs.lstatSync(path);
+    return true;
+  } catch (error) {
+    return error.code !== 'ENOENT';
+  }
+};
 const entries = async file => (await config(
   ...(file ? ['--file', file, '--no-includes'] : ['--includes']), '--null', '--list',
 )).split('\0');
@@ -203,7 +212,9 @@ async function update(held) {
     }
     if (!(await stillPublished()) || (await entries()).join('\0') !== effective.join('\0') ||
         !(await sameLog()) || stopped || !held() || fs.realpathSync(logical) !== target ||
-        !fs.readFileSync(target).equals(original)) return;
+        !fs.readFileSync(target).equals(original) ||
+        // last, since an observer records without waiting for the lock this worker holds
+        (guard?.intent && observed(guard.intent))) return;
     fs.chmodSync(lock, fs.statSync(target).mode & 0o777);
     try {
       fs.renameSync(lock, target);
@@ -259,7 +270,7 @@ export async function publishTracking({
   write,
   verify,
   starting,
-  observationLock,
+  observation,
 }: {
   git: Git;
   env: NodeJS.ProcessEnv;
@@ -271,7 +282,8 @@ export async function publishTracking({
   write: TrackingWrite;
   verify(): Promise<boolean>;
   starting?: () => void;
-  observationLock?: FileHandle;
+  /** the worker holds `lock`, and an `intent` on disk declines the write. */
+  observation?: { lock: FileHandle; intent: string };
 }): Promise<'published' | 'declined' | 'busy' | 'edited' | undefined> {
   const { cwd } = git;
 
@@ -283,6 +295,7 @@ export async function publishTracking({
           log: branchLogArgs(write.branch),
           spelling: branchSpelling(write.branch),
           hooks: (await hooklessRefs(git)).args,
+          intent: observation?.intent,
         });
 
   const config = await git(
@@ -346,8 +359,8 @@ export async function publishTracking({
       env: workerEnv,
       timeout: 60_000,
       killSignal: 'SIGTERM',
-      locks: observationLock
-        ? [...lock.handles(), observationLock]
+      locks: observation
+        ? [...lock.handles(), observation.lock]
         : lock.handles(),
       ...(release && { release }),
     },

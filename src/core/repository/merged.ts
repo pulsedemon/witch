@@ -69,6 +69,7 @@ import { trackingStamp } from './tracking-stamp.js';
 import type { BaseTracking, HeadBinding, HeadCheck } from './head-retention.js';
 import { failing, list, removeLeftovers } from './merged-leftovers.js';
 import {
+  keepUnpublished,
   publishRegisteredUpstream,
   rememberUpstream,
   suppressObservedUpstream,
@@ -1133,20 +1134,20 @@ async function cleanLeft(
   const { number, branch, base } = pullRequest;
   const head = headGit(git, branch);
 
-  if (
-    progress.upstreamWritten &&
-    progress.upstreamWritten.state !== 'published'
-  )
-    return keepBranch(pullRequest, 'its upstream write was never confirmed');
-
-  if (progress.upstreamWritten) progress.baseRemote = progress.upstreamWritten;
-
   const stopped = progress.deleted?.includes(branch)
     ? failing(
         `#${number} merged and branch ${branch} was deleted, but the rest of its cleanup failed`,
         signal,
       )
     : stopping(pullRequest, signal);
+
+  const unpublished = await keepUnpublished(git, pullRequest, progress).catch(
+    stopped,
+  );
+
+  if (unpublished) return unpublished;
+
+  if (progress.upstreamWritten) progress.baseRemote = progress.upstreamWritten;
 
   const look = async () => {
     const status = await read(git).catch(stopped);
