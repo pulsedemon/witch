@@ -30,6 +30,7 @@ import type { RegisteredHead } from './registered-head.js';
 import { configEnv } from './repository.js';
 import { publishTracking, UnpublishedTrackingWrite } from './tracking-write.js';
 import {
+  intentPath,
   lockUpstreamObservation,
   upstreamObservation,
   upstreamUnseen,
@@ -62,6 +63,31 @@ async function publishable(git: Git, request: PullRequest) {
     return remote;
 }
 
+async function observedUpstream(git: Git, request: PullRequest) {
+  const marker = upstreamObservation(await commonDirectory(git), request);
+
+  return !!marker && !upstreamUnseen(marker);
+}
+
+/** cleanup off the branch can't retry a write, so one that never published keeps it. */
+export async function keepUnpublished(
+  git: Git,
+  request: PullRequest,
+  { upstreamWritten: written }: MergeCleanup,
+) {
+  if (!written || written.state === 'published') return;
+
+  const observed =
+    written.state === 'declined' && (await observedUpstream(git, request));
+
+  return keepBranch(
+    request,
+    observed
+      ? `an upstream was observed on ${request.branch}`
+      : 'its upstream write was never confirmed',
+  );
+}
+
 export async function suppressObservedUpstream(
   git: Git,
   request: PullRequest,
@@ -69,9 +95,7 @@ export async function suppressObservedUpstream(
 ): Promise<void> {
   if (progress.openedAt === undefined || progress.upstreamWritten) return;
 
-  const marker = upstreamObservation(await commonDirectory(git), request);
-
-  if (marker && !upstreamUnseen(marker)) delete progress.openedAt;
+  if (await observedUpstream(git, request)) delete progress.openedAt;
 }
 
 /** use one branch and remote witness for the write and every later deletion check. */
@@ -128,7 +152,7 @@ export async function publishRegisteredUpstream(
     if (pending) {
       pending.state = 'declined';
 
-      return keep('its upstream changed');
+      return keep(`an upstream was observed on ${branch}`);
     }
 
     delete progress.upstreamWritten;
@@ -208,7 +232,10 @@ export async function publishRegisteredUpstream(
         verify: async () =>
           (await publishable(live, request)) === name &&
           (await matchesRegisteredHead(live, branch, write)),
-        observationLock,
+        observation: {
+          lock: observationLock,
+          intent: intentPath(upstreamMarker),
+        },
         starting: () => {
           write.state = 'writing';
         },
@@ -246,7 +273,7 @@ export async function publishRegisteredUpstream(
     }
 
     progress.deferred =
-      'the branch, remote-tracking ref, Git config or merge proof history changed during the upstream write';
+      'the branch, remote-tracking ref, Git config or merge proof history changed, or an upstream observation arrived, during the upstream write';
 
     return 'blocked';
   }
