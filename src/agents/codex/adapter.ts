@@ -65,7 +65,7 @@ import {
 } from './review-turn.js';
 import type { ReviewTurn } from './review-turn.js';
 import { diffLines } from '../file-diff.js';
-import { errorMessage } from '../../errors.js';
+import { errorMessage, Refusal } from '../../errors.js';
 import {
   beforeDeadline,
   closeFailedStart,
@@ -675,25 +675,26 @@ export class CodexSession implements AgentSession {
       await this.configureCompaction();
 
       if (
-        !this.active(turn) ||
-        (canStart &&
-          (!(await turn.placement.wait(canStart)) || !this.active(turn)))
-      ) {
-        if (this.turn === turn) this.finish('interrupted');
+        this.active(turn) &&
+        (!canStart ||
+          ((await turn.placement.wait(canStart)) && this.active(turn)))
+      )
+        await this.rpc
+          .request(
+            'thread/compact/start',
+            { threadId: this.info.id },
+            {
+              onWrite: () => {
+                onWrite?.('compact');
+                turn.submitted = true;
+              },
+            },
+          )
+          .catch((error: unknown) => {
+            if (!(error instanceof Refusal)) throw error;
+          });
 
-        return { ...(await turn.finished.promise), inputUnsent: true };
-      }
-
-      await this.rpc.request(
-        'thread/compact/start',
-        { threadId: this.info.id },
-        {
-          onWrite: () => {
-            onWrite?.('compact');
-            turn.submitted = true;
-          },
-        },
-      );
+      if (!turn.submitted && this.turn === turn) this.finish('interrupted');
     } catch (error) {
       if (this.turn === turn) this.finish('failed', errorMessage(error));
     }
