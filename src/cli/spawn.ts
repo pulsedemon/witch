@@ -1366,7 +1366,7 @@ async function fillSlots(
 }
 
 /**
- * whether a conversation the store holds open has its `cwd` at or under the path, read on every query. one without a
+ * whether a conversation a Witch has open has its `cwd` at or under the path, read on every query. one without a
  * readable record, or an unreadable ledger, rejects the query, since its session could be anywhere.
  */
 export function sessionsIn(
@@ -1374,7 +1374,7 @@ export function sessionsIn(
 ): (path: string) => Promise<boolean> {
   return async (path) => {
     const store = await StateStore.open(stateRoot);
-    const ids = [...(await store.openConversations()).keys()];
+    const ids = await store.openSessions();
     const { records, unreadable } = await store.records(ids);
 
     // a new conversation locks before its first save
