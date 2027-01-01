@@ -130,7 +130,8 @@ export class SessionLink {
   private stopRestoring?: () => void;
   private aborter?: AbortController;
   private compactions = 0;
-  private independentWrites = 0;
+  private independentRuns = 0;
+  private backgroundStarts = 0;
   private pendingTurnOwnership?: () => boolean;
   private turnOwnedRun = false;
   /** sessions that left the link whose process or shell may still write notes. */
@@ -171,30 +172,36 @@ export class SessionLink {
     stopped: () => boolean,
   ) {
     const work = async () => {
-      const ownsWrites = this.memoryOwner();
+      const strict = this.memoryOwner();
+      const activity = await setup();
+      const runs = this.settlement.hasWriter ? undefined : this.independentRuns;
 
-      return { ...(await setup()), ownsWrites };
+      const ownsWrites = (save?: 'completed') =>
+        save === 'completed' ? this.ownsRun(runs) : strict();
+
+      return { ...activity, ownsWrites };
     };
 
     if (kind === 'memory-edit' || !this.settlement.hasWriter)
       return this.settlement.exclusive(work);
 
-    const result = await this.settlement.run(async (beside) => {
-      if (beside || stopped()) return;
-
-      return work();
-    });
+    const result = await this.settlement.run(async (beside) =>
+      beside || stopped() ? undefined : work(),
+    );
 
     if (result === undefined) throw new Refusal('Memory setup canceled');
 
     return result;
   }
 
-  /** tracks independent writes through staging; later worktree edits cannot change the captured tree. */
-  memoryOwner(independent = false): () => boolean {
-    const starts = this.independentWrites;
+  private readonly ownsRun = (runs: number | undefined) =>
+    runs === this.independentRuns && this.pendingTurnOwnership?.() !== false;
 
-    const noBackgroundWriter = () => {
+  memoryOwner(independent = false): () => boolean {
+    const runs = this.independentRuns;
+    const workers = this.backgroundStarts;
+
+    const noWorkers = () => {
       const { backgroundCommands, subagents } = this.host.snapshot();
 
       return (
@@ -207,20 +214,15 @@ export class SessionLink {
 
     const { nativeRunning, sourceReserved } = this.host.snapshot();
 
-    const exclusive =
-      (independent || !nativeRunning) &&
-      !sourceReserved &&
-      noBackgroundWriter();
+    if ((!independent && nativeRunning) || sourceReserved || !noWorkers())
+      return () => false;
 
     return () =>
-      exclusive &&
-      starts === this.independentWrites &&
-      this.pendingTurnOwnership?.() !== false &&
-      noBackgroundWriter();
+      this.ownsRun(runs) && workers === this.backgroundStarts && noWorkers();
   }
 
   private settleRunOwnership(): void {
-    if (this.pendingTurnOwnership?.() === false) this.independentWrites++;
+    if (this.pendingTurnOwnership?.() === false) this.independentRuns++;
 
     this.pendingTurnOwnership = undefined;
   }
@@ -356,14 +358,11 @@ export class SessionLink {
 
     const { run, status } = event.subagent;
 
-    if (status === 'running') {
-      this.independentWrites++;
-      this.host.output.background(event);
-
-      return;
-    }
+    if (status === 'running') this.backgroundStarts++;
 
     this.host.output.background(event);
+
+    if (status === 'running') return;
 
     return this.host
       .snapshot()
@@ -1315,7 +1314,7 @@ export class SessionLink {
     } else if (event.type === 'subagent') {
       this.switching?.observe(event.subagent);
 
-      if (event.subagent.status === 'running') this.independentWrites++;
+      if (event.subagent.status === 'running') this.backgroundStarts++;
 
       // a closing session can still end its listed rows, and fail a plan review whose start arrived while it wasn't live
       const finishing =
@@ -1332,7 +1331,7 @@ export class SessionLink {
       if (this.live(agent) || finishing)
         host.output.background(event, conversation.cwd);
     } else if (event.type === 'command') {
-      if (event.command.status === 'running') this.independentWrites++;
+      if (event.command.status === 'running') this.backgroundStarts++;
 
       if (!this.switching?.receive(event.command) && this.live(agent))
         host.output.background(event, conversation.cwd);
@@ -1354,7 +1353,7 @@ export class SessionLink {
         if (live && currentConnection && event.pendingTurnOwnership) {
           this.settleRunOwnership();
           this.pendingTurnOwnership = event.pendingTurnOwnership;
-        } else this.independentWrites++;
+        } else this.independentRuns++;
       }
 
       if (!event.running && currentConnection) this.settleRunOwnership();
