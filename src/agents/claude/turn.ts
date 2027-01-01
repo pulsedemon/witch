@@ -48,7 +48,7 @@ export interface Turn {
   answer?: string;
   compaction?: true;
   recovering?: boolean;
-  mixedMemory?: true;
+  mixedMemory?: 'uncertain' | 'foreign';
 }
 
 interface ProvisionalRun {
@@ -58,11 +58,17 @@ interface ProvisionalRun {
   owned: boolean;
 }
 
-function provisionalRun(turn: Turn, session: string): ProvisionalRun {
+function provisionalRun(
+  turn: Turn,
+  session: string,
+  compact: string | undefined,
+): ProvisionalRun {
   const inputs = new Map<string, boolean>();
 
   for (const [uuid, { pending }] of turn.inputs)
     if (pending) inputs.set(uuid, false);
+
+  if (compact) inputs.set(compact, false);
 
   return { turn, session, inputs, owned: false };
 }
@@ -87,9 +93,25 @@ function confirmRunStart(
 export class NativeRun {
   running = false;
   lifecycle = false;
+  private sessionEstablished = false;
   private acknowledgedBeforeRunning?: Turn;
   private frame?: 'init' | 'result';
   private start?: ProvisionalRun;
+
+  constructor(private readonly pendingCompact: () => string | undefined) {}
+
+  private checkInputs(turn: Turn, uuids: unknown): void {
+    if (
+      Array.isArray(uuids) &&
+      uuids.some(
+        (id: unknown) =>
+          typeof id === 'string' &&
+          !turn.inputs.has(id) &&
+          id !== this.pendingCompact(),
+      )
+    )
+      turn.mixedMemory = 'foreign';
+  }
 
   state(
     message: SDKSessionStateChangedMessage,
@@ -101,6 +123,8 @@ export class NativeRun {
     const starting = message.state === 'running' && !this.running;
     this.running = message.state !== 'idle';
     this.lifecycle = true;
+
+    if (this.running) this.sessionEstablished = true;
 
     if (!this.running) {
       this.acknowledgedBeforeRunning = undefined;
@@ -127,7 +151,7 @@ export class NativeRun {
       !turn.interrupted &&
       message.session_id === session
     ) {
-      const start = provisionalRun(turn, session);
+      const start = provisionalRun(turn, session, this.pendingCompact());
 
       if (start.inputs.size) {
         this.start = start;
@@ -153,12 +177,16 @@ export class NativeRun {
     if (state !== 'started') start.inputs.delete(uuid);
     else if (
       start.inputs.has(uuid) ||
-      (this.frame === 'result' && turn.inputs.get(uuid)?.pending)
+      (this.frame === 'result' &&
+        (turn.inputs.get(uuid)?.pending || uuid === this.pendingCompact()))
     )
       start.inputs.set(uuid, true);
   }
 
-  initialized(turn: Turn | undefined, message: SDKSystemMessage): void {
+  private initialized(turn: Turn | undefined, message: SDKSystemMessage): void {
+    if (turn && 'user_message_uuids' in message)
+      this.checkInputs(turn, message.user_message_uuids);
+
     if (!this.running) return;
 
     const start = this.start;
@@ -171,16 +199,38 @@ export class NativeRun {
       confirmRunStart(start, message);
 
     // Claude can open another batch without reporting idle between batches.
-    if (this.frame && turn && !owned) turn.mixedMemory = true;
+    if (this.frame && turn && !owned) turn.mixedMemory = 'foreign';
 
     this.frame = 'init';
   }
 
-  receive(turn: Turn | undefined, message: SDKMessage): void {
-    if (!this.running) return;
+  /** only the first init can establish a different session ID. idle can leave a steer pending. */
+  receive(
+    turn: Turn | undefined,
+    message: SDKMessage,
+    session: string | undefined,
+  ): boolean {
+    const init = message.type === 'system' && message.subtype === 'init';
+
+    if (init || message.type === 'result') {
+      const foreign = session !== undefined && message.session_id !== session;
+
+      if (foreign && (!init || this.sessionEstablished)) return false;
+
+      this.sessionEstablished = true;
+
+      if (foreign) return true;
+    }
+
+    if (init) this.initialized(turn, message);
+
+    if (turn && message.type === 'result')
+      this.checkInputs(turn, resultInputs(message));
+
+    if (!this.running) return true;
 
     if (message.type === 'result') {
-      if (this.frame === 'result' && turn) turn.mixedMemory = true;
+      if (this.frame === 'result' && turn) turn.mixedMemory ??= 'uncertain';
 
       this.start = undefined;
       this.frame = 'result';
@@ -191,14 +241,19 @@ export class NativeRun {
           message.event.type === 'message_start') ||
         (message.type === 'user' &&
           Array.isArray(message.message.content) &&
-          message.message.content.some(({ type }) => type === 'tool_result')))
+          message.message.content.some(
+            ({ type }) => type === 'tool_result',
+          ))) &&
+      message.parent_tool_use_id === null
     )
       this.start = undefined;
+
+    return true;
   }
 
   nextBatch(turn: Turn, session: string): void {
     if (this.running && !turn.interrupted)
-      this.start = provisionalRun(turn, session);
+      this.start = provisionalRun(turn, session, this.pendingCompact());
   }
 }
 
@@ -394,7 +449,7 @@ export function correlateResult(
     (uuid) => uuid !== undefined && turn.inputs.has(uuid),
   ).length;
 
-  if (!matched || matched !== uuids.length) turn.mixedMemory = true;
+  if (!matched || matched !== uuids.length) turn.mixedMemory ??= 'uncertain';
 
   return matched > 0;
 }
@@ -544,8 +599,10 @@ export function resolveTurn(
     ...(turn.inputs.get(turn.initialInput!)?.unread && { inputUnread: true }),
     ...(turn.inputs.get(turn.context!)?.unread && { contextUnread: true }),
     ...(turn.interrupted && { status: 'interrupted' }),
-    ...(result.exhausted &&
-      (turn.mixedMemory || !sessionLifecycle) && { mixedMemory: true }),
+    ...(((result.exhausted && (turn.mixedMemory || !sessionLifecycle)) ||
+      (result.status === 'completed' && turn.mixedMemory === 'foreign')) && {
+      mixedMemory: true,
+    }),
     ...(delivery && { familiarReportDelivery: delivery }),
   });
 }

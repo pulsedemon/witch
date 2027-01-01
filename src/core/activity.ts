@@ -153,45 +153,32 @@ export function notesMessage(
   return `chore(memory): save ${agent} notes\n\n${memoryAttribution(conversation.id, run)}`;
 }
 
-export function commitNotes(
-  workspace: Workspace,
-  conversation: ConversationRecord,
-  agent: string,
-  run: string,
-  accept = () => true,
-): Promise<void> {
-  return workspace.commit(notesMessage(conversation, agent, run), accept);
-}
-
 /** keeps ordinary failures pending and saves a confirmed refusal only with a verified writer. */
 export async function endActivity(
   workspace: Workspace,
   conversation: ConversationRecord,
   activity: Activity,
   completed: boolean,
-  accept = () => true,
-  refusal?: {
-    ownsWrites(): boolean;
-
-    persist(): Promise<void>;
-  },
+  accept: () => boolean,
+  ownsWrites: () => boolean,
+  persistRefusal?: () => Promise<void>,
 ): Promise<void> {
-  if (refusal) {
+  if (persistRefusal) {
     // a later native start clears notesRun, including while an explicit accept is capturing its tree
     activity.kind = 'refusal';
-    await refusal.persist();
-    const notes = await workspace.capture(refusal.ownsWrites);
+    await persistRefusal();
+    const notes = await workspace.capture(ownsWrites);
 
     if (!notes) return;
 
-    if (refusal.ownsWrites()) {
+    if (ownsWrites()) {
       conversation.notesRun = {
         agent: activity.agent,
         id: activity.id,
         refusalTree: notes.tree,
       };
 
-      await refusal.persist();
+      await persistRefusal();
     }
 
     await workspace.commitCaptured(
@@ -201,20 +188,21 @@ export async function endActivity(
       true,
     );
 
-    if (!refusal.ownsWrites() || !(await workspace.isDirty()))
+    if (!ownsWrites() || !(await workspace.isDirty()))
       delete conversation.notesRun;
 
     return;
   }
 
-  if (completed)
-    await commitNotes(
-      workspace,
-      conversation,
-      activity.agent,
-      activity.id,
+  if (completed) {
+    await workspace.commit(
+      notesMessage(conversation, activity.agent, activity.id),
       accept,
+      () => ownsWrites() && accept(),
     );
+
+    if (!ownsWrites()) return;
+  }
 
   if ((!completed || !accept()) && (await workspace.isDirty())) return;
 

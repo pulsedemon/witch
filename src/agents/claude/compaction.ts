@@ -10,7 +10,7 @@ export class ClaudeCompaction {
   private error?: string;
 
   constructor(
-    private readonly uuid: string,
+    readonly uuid: string,
     private started: boolean,
   ) {}
 
