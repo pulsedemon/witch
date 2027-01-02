@@ -16,6 +16,13 @@ import {
   type PullRequest,
 } from './pull-requests.js';
 import { UpstreamObservations } from './upstream-observation.js';
+import { gitIn } from './checkout-git.js';
+import { readStatusConfig } from './status-config.js';
+import {
+  restoredUpstream,
+  samePublication,
+  type RestoredUpstream,
+} from './registered-head.js';
 
 const execute = promisify(execFile);
 
@@ -145,64 +152,12 @@ export function gitEnv(args: string[], env: NodeJS.ProcessEnv) {
 /** without a local clean filter, a working copy that matches the index after filtering can look modified. */
 export async function statusSettings(run: Run, cwd: string) {
   const env = configEnv();
-  const filtersDisabled = await disableLocalFilters(run, cwd, env);
+  const settings = await readStatusConfig(run, cwd, env);
   env.GIT_NO_LAZY_FETCH = '1';
   // older Git ignores GIT_NO_LAZY_FETCH, so transports stay disabled too
   env.GIT_ALLOW_PROTOCOL = '';
 
-  return { filtersDisabled, env };
-}
-
-/**
- * status runs a clean filter on a file whose stat data changed. keep user filters and blank repository drivers.
- * an empty `process` stops `clean` too, and `required` would fail the read.
- * set through the environment, since `-c` splits a name at its `=`. a name Node decoded lossily can't be set, so it throws.
- */
-async function disableLocalFilters(
-  run: Run,
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-): Promise<boolean> {
-  const { stdout } = await run(
-    'git',
-    ['config', '-z', '--name-only', '--show-scope', '--list'],
-    { cwd, timeout: 10_000, env },
-  );
-
-  const entries = stdout.split('\0');
-  const drivers = new Set<string>();
-
-  for (let index = 0; index + 1 < entries.length; index += 2) {
-    const name = /^filter\.(.*)\.(?:clean|process)$/s.exec(
-      entries[index + 1]!,
-    )?.[1];
-
-    if (name === undefined || !['local', 'worktree'].includes(entries[index]!))
-      continue;
-
-    if (name.includes('\uFFFD'))
-      throw new Error("a filter driver's name isn't valid UTF-8");
-
-    drivers.add(name);
-  }
-
-  if (!drivers.size) return false;
-
-  let count = Number(env.GIT_CONFIG_COUNT) || 0;
-
-  const set = (key: string, value: string) => {
-    env[`GIT_CONFIG_KEY_${count}`] = key;
-    env[`GIT_CONFIG_VALUE_${count++}`] = value;
-  };
-
-  for (const name of drivers) {
-    set(`filter.${name}.process`, '');
-    set(`filter.${name}.required`, 'false');
-  }
-
-  env.GIT_CONFIG_COUNT = String(count);
-
-  return true;
+  return { ...settings, env };
 }
 
 /** reads `git status --porcelain=v2 --branch`. */
@@ -618,8 +573,19 @@ export class RepositoryWatch {
     this.startedAt = performance.now();
     let repository: Repository | undefined;
     let failure: unknown;
+    let restored: RestoredUpstream | 'unknown' | undefined;
 
     try {
+      const { env, hasProof } = await statusSettings(this.run, this.cwd);
+
+      const proofGit = () =>
+        gitIn(this.cwd, AbortSignal.timeout(1000), undefined, env);
+
+      if (hasProof)
+        restored =
+          (await restoredUpstream(proofGit()).catch(() => undefined)) ??
+          'unknown';
+
       const { stdout } = await this.run(
         'git',
         // a submodule's own config could run a filter; merge cleanup's own read still counts dirty submodules
@@ -627,11 +593,24 @@ export class RepositoryWatch {
         {
           cwd: this.cwd,
           timeout: 10_000,
-          env: await statusEnv(this.run, this.cwd),
+          env,
         },
       );
 
       repository = parseStatus(stdout);
+
+      if (repository.upstream && restored !== 'unknown') {
+        if (restored) {
+          if (!(await samePublication(proofGit(), restored).catch(() => false)))
+            restored.changed = true;
+        } else if (
+          await statusSettings(this.run, this.cwd).then(
+            ({ hasProof }) => hasProof,
+            () => true,
+          )
+        )
+          restored = 'unknown';
+      }
     } catch (error) {
       // unavailable status leaves Git out, including when a partial clone lacks an object
       failure = error;
@@ -640,7 +619,14 @@ export class RepositoryWatch {
     try {
       const knownPr = this.pullRequest?.value;
 
-      if (await this.upstream.sample(repository, this.reads + 1, knownPr))
+      if (
+        await this.upstream.sample(
+          repository,
+          this.reads + 1,
+          knownPr,
+          restored,
+        )
+      )
         this.refreshPullRequest();
 
       await this.upstream.flush();
@@ -773,10 +759,19 @@ export class RepositoryWatch {
 
         await settle();
 
-        if (value && !moved())
-          await this.upstream
-            .record(value, ordinal, this.snapshot)
-            ?.then(settle);
+        // status can replace the sample while the project and config checks run.
+        if (value && !moved() && this.refreshing) {
+          await this.refreshing;
+          await settle();
+        }
+
+        if (value && !moved()) {
+          if (this.refreshing) discard();
+          else
+            await this.upstream
+              .record(value, ordinal, this.snapshot)
+              ?.then(settle);
+        }
 
         read = value;
 

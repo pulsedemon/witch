@@ -6,6 +6,7 @@ import {
   branchExists,
   branchLogArgs,
   branchLogDigest,
+  branchTip,
   headGit,
 } from './branch-refs.js';
 import { commonDirectory, unlessExit1 } from './checkout-git.js';
@@ -15,11 +16,13 @@ import type { BaseTracking, HeadBinding } from './head-retention.js';
 import { runCommand } from './command.js';
 import { gitHubRepository, newestPullRequestSecond } from './pull-requests.js';
 import type { PullRequest } from './pull-requests.js';
+import { observationKey, observationPath } from './upstream-observation.js';
 
 export interface RegisteredHead extends BaseTracking {
   /** a different URL can resolve to the same endpoint. */
   configured: string;
   reflog: string;
+  observations: string[];
 }
 
 /** a copy, rename or forced creation can inherit reflog entries from the previous branch. */
@@ -101,9 +104,9 @@ export function registeredTracking(
 const digest = (fields: (string | number)[]) =>
   createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 
-const proofKey = 'witch.mergeproof';
+export const proofKey = 'witch.mergeproof';
 
-function identity(request: PullRequest, id = request.nodeId) {
+function repositoryKey(request: PullRequest, id: string) {
   const repo = gitHubRepository(request.url);
 
   if (repo && id) return digest([repo.host.toLowerCase(), id]);
@@ -216,7 +219,8 @@ async function readHistory(file: string) {
 }
 
 async function proofsFor(git: Git, head: string, current: Proof | undefined) {
-  const file = join(await commonDirectory(git), 'witch-merge-proof.' + head);
+  const directory = await commonDirectory(git);
+  const file = join(directory, 'witch-merge-proof.' + head);
   const text = await readHistory(file);
   const records = new Map<string, Proof>();
   let latest: Proof | undefined;
@@ -243,6 +247,7 @@ async function proofsFor(git: Git, head: string, current: Proof | undefined) {
   }
 
   return {
+    directory,
     latest,
     records,
     archive: {
@@ -262,7 +267,7 @@ export async function registrationProof(
   binding: RegisteredHead,
   closing?: AbortSignal,
 ) {
-  const pr = identity(request);
+  const pr = observationKey(request);
 
   if (!pr) return;
 
@@ -294,7 +299,7 @@ export async function registrationProof(
 
       if (second !== undefined)
         observed = {
-          repository: identity(request, request.creation.repositoryId)!,
+          repository: repositoryKey(request, request.creation.repositoryId)!,
           second,
         };
     }
@@ -309,13 +314,68 @@ export async function registrationProof(
   });
 }
 
+export interface RestoredUpstream {
+  key?: string;
+  earlier?: string[];
+  ref?: string;
+  current?: string;
+  changed?: boolean;
+  branch: string;
+  commit: string;
+  upstream?: string;
+}
+
+/** the worker publishes both upstream keys and the proof in one config rename. */
+export async function samePublication(git: Git, before: RestoredUpstream) {
+  return (await currentProof(git))?.text === before.current;
+}
+
+/** a proof read after status could hide tracking that the user removed between the two reads. */
+export async function restoredUpstream(
+  git: Git,
+): Promise<RestoredUpstream | undefined> {
+  const ref = await git('symbolic-ref', '--quiet', 'HEAD');
+
+  if (!ref.startsWith('refs/heads/')) return;
+
+  const branch = ref.slice('refs/heads/'.length);
+  const commit = await branchTip(git, branch);
+
+  if (!commit) return;
+
+  return withCurrentProof(git, async (current) => {
+    const history = await proofsFor(git, digest([branch, commit]), current);
+    const head = { branch, commit, current: current?.text };
+
+    if (!history.latest) return head;
+
+    const binding = await checkTracking(
+      git,
+      branch,
+      history,
+      undefined,
+      'watch',
+    );
+
+    return {
+      ...head,
+      key: history.latest.pr,
+      earlier: [...history.records.keys()].slice(0, -1),
+      ref: binding ? registeredTracking(branch, binding).upstream : undefined,
+      upstream: binding ? binding.short : undefined,
+    };
+  });
+}
+
+type CleanupPhase = 'fresh' | 'registered' | 'prepared';
+
 /** undefined leaves the ordinary tracking checks in charge. false rules out deleting a present branch. */
 export async function readRegisteredHead(
   git: Git,
   branch: string,
   commit: string,
   request: PullRequest | undefined,
-  phase: 'fresh' | 'registered' | 'prepared',
+  phase: CleanupPhase,
 ): Promise<RegisteredHead | false | undefined> {
   const key = digest([branch, commit]);
 
@@ -325,7 +385,7 @@ export async function readRegisteredHead(
       branch,
       await proofsFor(git, key, current),
       request,
-      phase === 'registered',
+      phase,
     );
 
   // prepared deletion already holds this ref and checks config around the lookup.
@@ -337,13 +397,13 @@ export async function readRegisteredHead(
 async function checkTracking(
   git: Git,
   branch: string,
-  { latest, records }: Awaited<ReturnType<typeof proofsFor>>,
+  { directory, latest, records }: Awaited<ReturnType<typeof proofsFor>>,
   request: PullRequest | undefined,
-  freshRegistration: boolean,
-): Promise<RegisteredHead | false | undefined> {
+  phase: CleanupPhase | 'watch',
+): Promise<(RegisteredHead & { short: string }) | false | undefined> {
   if (!latest || !(await branchExists(git, branch))) return;
 
-  const pr = request && identity(request);
+  const pr = request && observationKey(request);
 
   if (request && !pr) return false;
 
@@ -356,15 +416,23 @@ async function checkTracking(
       '',
     );
 
-  const [remote, merge, upstream] = await Promise.all([
+  const [remote, merge, refs] = await Promise.all([
     setting('remote'),
     setting('merge'),
-    head('for-each-ref', '--format=%(upstream)', `refs/heads/${branch}`),
+    head(
+      // porcelain shortens the upstream without checking lower-priority ref names.
+      ...(phase === 'watch' ? ['-c', 'core.warnAmbiguousRefs=false'] : []),
+      'for-each-ref',
+      '--format=%(upstream)%00%(upstream:short)',
+      `refs/heads/${branch}`,
+    ),
   ]);
+
+  const [upstream, short] = refs.split('\0');
 
   // only fresh registration can bind a later pr on an untracked replacement.
   if (
-    freshRegistration &&
+    phase === 'registered' &&
     request &&
     !request.fork &&
     !own &&
@@ -384,7 +452,11 @@ async function checkTracking(
 
   const tracking = registeredTracking(branch, current);
 
-  if (merge !== tracking.merge + '\0' || upstream !== tracking.upstream)
+  if (
+    merge !== tracking.merge + '\0' ||
+    upstream !== tracking.upstream ||
+    !short
+  )
     return false;
 
   // only a pr opened after this branch was witnessed can ignore superseded proofs.
@@ -394,7 +466,7 @@ async function checkTracking(
     !request.fork &&
     latest.observed &&
     request.creation.second > latest.observed.second &&
-    identity(request, request.creation.repositoryId) ===
+    repositoryKey(request, request.creation.repositoryId) ===
       latest.observed.repository;
 
   const checks =
@@ -413,7 +485,12 @@ async function checkTracking(
 
   if (!reflog) return false;
 
-  const binding = { ...current, reflog };
+  const binding = {
+    ...current,
+    reflog,
+    short,
+    observations: checks.map(({ pr }) => observationPath(directory, pr)),
+  };
 
   return checks.every(
     ({ head, pr, openedAt, text, observed }) =>

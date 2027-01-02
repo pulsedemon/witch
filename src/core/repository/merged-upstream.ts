@@ -18,9 +18,11 @@ import {
   unconfiguredRemote,
 } from './head-retention.js';
 import type { MergeCleanup } from './merged.js';
+import { resumable } from './merged-switch.js';
 import type { PullRequest } from './pull-requests.js';
 import {
   matchesRegisteredHead,
+  readRegisteredHead,
   registeredLog,
   registeredRemote,
   registeredTracking,
@@ -32,13 +34,14 @@ import { publishTracking, UnpublishedTrackingWrite } from './tracking-write.js';
 import {
   intentPath,
   lockUpstreamObservation,
+  unrecordedObservation,
   upstreamObservation,
   upstreamUnseen,
 } from './upstream-observation.js';
 
 type CheckoutLock = NonNullable<Awaited<ReturnType<typeof lockCheckout>>>;
 
-export function rememberUpstream(
+function rememberUpstream(
   progress: MergeCleanup,
   branch: string,
   binding: RegisteredHead,
@@ -96,6 +99,38 @@ export async function suppressObservedUpstream(
   if (progress.openedAt === undefined || progress.upstreamWritten) return;
 
   if (await observedUpstream(git, request)) delete progress.openedAt;
+}
+
+export async function registeredUpstreamProblem(
+  git: Git,
+  pullRequest: PullRequest,
+  progress: MergeCleanup,
+) {
+  if (progress.upstreamChanged) return 'its upstream changed';
+
+  if (!resumable(progress) && !progress.deleted && !progress.tracked) {
+    const { branch, commit } = pullRequest;
+
+    const binding = await readRegisteredHead(
+      git,
+      branch,
+      commit,
+      pullRequest,
+      progress.openedAt === undefined ? 'fresh' : 'registered',
+    );
+
+    if (binding === false) return 'its branch or remote changed';
+
+    if (binding) rememberUpstream(progress, branch, binding);
+  }
+
+  const written = progress.upstreamWritten;
+
+  if (
+    written?.state === 'published' &&
+    !written.observations.every(upstreamUnseen)
+  )
+    return `an upstream was observed on ${pullRequest.branch}`;
 }
 
 /** use one branch and remote witness for the write and every later deletion check. */
@@ -180,6 +215,7 @@ export async function publishRegisteredUpstream(
   const write = pending ?? {
     ...(await registeredRemote(git, name).catch(stopped)),
     reflog,
+    observations: [upstreamMarker],
     state: 'declined' as const,
   };
 
@@ -200,9 +236,11 @@ export async function publishRegisteredUpstream(
 
     if (await blocked()) return 'blocked';
 
-    const observationLock = await lockUpstreamObservation(upstreamMarker).catch(
-      () => undefined,
-    );
+    const observationLock = (await unrecordedObservation(upstreamMarker).catch(
+      () => true,
+    ))
+      ? undefined
+      : await lockUpstreamObservation(upstreamMarker).catch(() => undefined);
 
     if (!observationLock) {
       progress.deferred = 'upstream observation is pending or unavailable';
