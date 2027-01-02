@@ -1,7 +1,28 @@
 import { branchSpelling } from './branch-refs.js';
-import { checkObjectId, commitAt, fetchRemote } from './checkout-git.js';
+import {
+  checkObjectId,
+  fetchRemote,
+  gitIn,
+  remoteGit,
+  unlessExit1,
+} from './checkout-git.js';
 import type { Git } from './checkout-git.js';
 import { runCommand } from './command.js';
+
+const existingCommit = (git: Git, revision: string) =>
+  unlessExit1(
+    git(
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      '--end-of-options',
+      `${revision}^{commit}`,
+    ),
+    undefined,
+  );
+
+export const upstreamCommit = (git: Git, base: string) =>
+  existingCommit(git, `${base}@{upstream}`);
 
 /** stdin and latin1 preserve ref bytes that can't round-trip through a UTF-8 argument. */
 async function refFields(
@@ -103,16 +124,52 @@ function fetchDestination(upstream: string) {
     : `refs/heads/${name}`;
 }
 
-async function trackedCommit(git: Git, upstream: string) {
-  const ref = Buffer.from(fetchDestination(upstream), 'latin1');
+export async function trackedCommit(git: Git, upstream: string) {
+  const destination = fetchDestination(upstream);
+
+  // Git leaves an abbreviated local upstream unexpanded while its branch is missing.
+  if (!destination.startsWith('refs/')) return undefined;
+
+  const ref = Buffer.from(destination, 'latin1');
   const id = await refFields(git, ref, '%(objectname)');
 
-  if (id === null)
-    throw new Error('Git did not find the exact ref for the fast-forward.');
+  if (id === null) return undefined;
 
   checkObjectId(id);
 
-  return commitAt(git, `${id}^{commit}`);
+  return existingCommit(git, id);
+}
+
+/** another refspec can fill the tracking ref while its own source is gone, so ask the remote for the source. */
+export async function sourceCommit(git: Git, remote: string, upstream: string) {
+  const source = upstream.split('\0')[2]!;
+
+  const latin1 = gitIn(git.cwd, git.signal, undefined, git.env, {
+    stdoutEncoding: 'latin1',
+  });
+
+  // the glob stands in for bytes an argument can't carry. the names are matched exactly below.
+  const pattern = source.replace(/[^ -~]/g, '*');
+  const listed = await remoteGit(latin1, 'ls-remote', '--', remote, pattern);
+
+  const ids = new Map(
+    listed.split('\n').map((row) => {
+      const [id = '', name = ''] = row.split('\t');
+
+      return [name, id];
+    }),
+  );
+
+  // Git expands an abbreviated source in this order on fetch.
+  const id = ['', 'refs/', 'refs/tags/', 'refs/heads/', 'refs/remotes/']
+    .map((prefix) => ids.get(prefix + source))
+    .find(Boolean);
+
+  if (!id) return undefined;
+
+  checkObjectId(id);
+
+  return existingCommit(git, id);
 }
 
 /** the commit fetched for `upstream`, or undefined when the base's upstream changed during the fetch. */
@@ -122,5 +179,10 @@ export async function fetchTracked(git: Git, base: string, upstream: string) {
 
   if ((await checkoutUpstream(git, base)) !== upstream) return;
 
-  return trackedCommit(git, upstream);
+  const commit = await trackedCommit(git, upstream);
+
+  if (!commit)
+    throw new Error('Git found no commit at the exact fast-forward ref.');
+
+  return commit;
 }
