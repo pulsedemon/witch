@@ -12,6 +12,7 @@ import { watchUpstream } from '../../../src/core/repository/branch-upstream.js';
 import { gitIn } from '../../../src/core/repository/checkout-git.js';
 import * as commands from '../../../src/core/repository/command.js';
 import { watchMerges } from '../../../src/core/repository/merge-watch.js';
+import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import { restoredUpstream } from '../../../src/core/repository/registered-head.js';
 import {
   parseStatus,
@@ -35,6 +36,7 @@ import {
 import { notices, when } from '../../fixtures/coordinator.js';
 import { git, identity } from '../../fixtures/git.js';
 import {
+  answeringOpenPulls,
   branches,
   freshMerged,
   merge,
@@ -48,6 +50,7 @@ import {
   opened,
   registered,
   request as mergedRequest,
+  type Registered,
 } from '../../fixtures/merged-registration.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import { repositoryRead, view } from '../../fixtures/repository.js';
@@ -362,9 +365,55 @@ test.for(['same', 'replacement'])(
   },
 );
 
-test.for(['restore', 'manual tracking after an unset'])(
-  'a tip advance retries an unavailable proof for %s at the original tip',
-  async (kind, t) => {
+async function restoreInOtherWorktree({
+  root,
+  checkout,
+  other,
+  origin,
+}: Registered) {
+  const linked = join(root, 'linked');
+  const branch = 'feat/y';
+
+  await git(
+    checkout,
+    'worktree',
+    'add',
+    '--no-track',
+    '-b',
+    branch,
+    linked,
+    'main',
+  );
+
+  await git(linked, 'commit', '--allow-empty', '-m', branch);
+  const tip = await git(linked, 'rev-parse', 'HEAD');
+  await git(linked, 'push', 'origin', branch);
+  await merge(other, branch, true);
+  const pr = { ...mergedRequest(tip, 9), branch };
+  const progress = opened();
+  const published = async () => progress.upstreamWritten?.state === 'published';
+
+  const gh = answeringOpenPulls(origin, { [branch]: 'echo 0' }).replace(
+    'number=7',
+    'number=9',
+  );
+
+  const result = await withGh(root, gh, () =>
+    cleanUpMerge(linked, pr, published, { progress }),
+  );
+
+  assert.equal(result, 'retry');
+  assert.equal(progress.upstreamWritten?.state, 'published');
+}
+
+test.for([
+  { source: 'restore', archived: false, manual: false },
+  { source: 'manual tracking after an unset', archived: false, manual: true },
+  { source: 'restore', archived: true, manual: false },
+  { source: 'manual tracking after an unset', archived: true, manual: true },
+])(
+  'a tip advance retries the original proof for $source (archived by another worktree: $archived)',
+  async ({ manual, archived }, t) => {
     const state = await registered('retained head');
     const { checkout, tip } = state;
     await deferAfterWrite(state);
@@ -380,7 +429,6 @@ test.for(['restore', 'manual tracking after an unset'])(
 
     t.onTestFinished(() => observation.close());
     const status = async () => parseStatus(await git(checkout, ...statusArgs));
-    const manual = kind !== 'restore';
 
     if (manual) {
       const proof = await restoredUpstream(gitIn(checkout));
@@ -412,6 +460,9 @@ test.for(['restore', 'manual tracking after an unset'])(
     await observation.record(merged, 5, advanced);
     assert.ok(upstreamUnseen(marker));
     assert.ok(await unrecordedObservation(marker));
+
+    if (archived) await restoreInOtherWorktree(state);
+
     timeout = false;
 
     await observation.sample(
@@ -423,6 +474,7 @@ test.for(['restore', 'manual tracking after an unset'])(
 
     await observation.record(merged, 6, advanced);
     assert.equal(await unrecordedObservation(marker), false);
+    assert.equal(observation.observed(pullRequestIdentity(merged)!), manual);
     assert.equal(await exists(marker), manual);
   },
 );

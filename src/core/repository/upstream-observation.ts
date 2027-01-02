@@ -9,8 +9,7 @@ import { statusEnv, type Repository, type Run } from './repository.js';
 import { tryOpenLocked } from '../../persistence/lock.js';
 import { pullRequestIdentity, type PullRequest } from './pull-requests.js';
 import {
-  readRegisteredHead,
-  samePublication,
+  restoredUpstreamAt,
   type RestoredUpstream,
 } from './registered-head.js';
 
@@ -153,8 +152,11 @@ export async function observationsBusy(markers: string[]) {
   return unrecordedObservation(markers[0]!);
 }
 
-interface Publication extends RestoredUpstream {
+interface Publication {
+  branch: string;
+  commit: string;
   key: string;
+  ref?: string;
 }
 
 interface Unclassified {
@@ -210,15 +212,30 @@ function explained(
 
     if (ref) return spells(ref, upstream);
 
-    return couldRestore(restored.branch, upstream);
+    // without a binding, only a name impossible for this branch rules out a restore.
+    const suffix = '/' + restored.branch;
+
+    return upstream.endsWith(suffix) || (upstream + '/HEAD').endsWith(suffix);
   });
 }
 
-/** without a binding, only a name impossible for this branch rules out a restore. */
-function couldRestore(branch: string, upstream: string) {
-  const suffix = '/' + branch;
+function admitIndependent(
+  sample: TrackingSample,
+  tentative: Sightings['tentative'],
+  restored?: RestoredUpstream,
+) {
+  let refresh = false;
 
-  return upstream.endsWith(suffix) || (upstream + '/HEAD').endsWith(suffix);
+  for (const [identity, pending] of tentative) {
+    if (pending.some((seen) => !explained(seen, restored))) {
+      sample.admitted.add(identity);
+      refresh = true;
+    }
+  }
+
+  tentative.clear();
+
+  return refresh;
 }
 
 function bind(sample: TrackingSample, identity: string) {
@@ -289,34 +306,13 @@ export class UpstreamObservations {
     const env = await statusEnv(this.run, this.cwd);
     const git = gitIn(this.cwd, AbortSignal.timeout(1000), undefined, env);
 
-    const binding = await readRegisteredHead(
+    const restored = await restoredUpstreamAt(
       git,
       current.branch,
       prior.commit,
-      undefined,
-      'fresh',
     );
 
-    const independent = async (seen: Unclassified) => {
-      if (binding === undefined || !couldRestore(current.branch, seen.upstream))
-        return true;
-
-      const { before } = seen;
-
-      return (
-        !!before && !explained(seen, before) && samePublication(git, before)
-      );
-    };
-
-    for (const [identity, pending] of prior.tentative) {
-      for (const seen of pending) {
-        if (!(await independent(seen))) continue;
-
-        current.admitted.add(identity);
-
-        break;
-      }
-    }
+    admitIndependent(current, prior.tentative, restored);
   }
 
   async sample(
@@ -383,7 +379,8 @@ export class UpstreamObservations {
     const publication =
       matched && key
         ? {
-            ...matched,
+            branch,
+            commit,
             key,
             ref:
               matched.ref ??
@@ -407,14 +404,7 @@ export class UpstreamObservations {
       }
     } else {
       // resolve the earlier sighting before an unset invalidates this restoration.
-      for (const [identity, pending] of current.tentative) {
-        if (pending.some((seen) => !explained(seen, matched))) {
-          current.admitted.add(identity);
-          refresh = true;
-        }
-      }
-
-      current.tentative.clear();
+      refresh = admitIndependent(current, current.tentative, matched);
       this.last = publication;
 
       if (key && (!upstream || upstream !== matched?.upstream))
