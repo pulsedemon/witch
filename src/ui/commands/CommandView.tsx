@@ -620,11 +620,16 @@ export function useCommandViews({
 function stoppedByRestart({
   backgroundCommands,
   subagents,
+  unlistedCommands,
 }: Coordinator['snapshot']): { run: unknown; label: string }[] {
   return [
     ...backgroundCommands.filter(runningCommand).map((command) => ({
-      run: command.firstListing ?? command,
+      run: command.unlisted ?? command.firstListing ?? command,
       label: `background command ${oneLine(command.description)}`,
+    })),
+    ...unlistedCommands.map((command) => ({
+      run: command,
+      label: `unconfirmed background command ${oneLine(command.description)}`,
     })),
     ...subagents
       .filter(({ status }) => status === 'running')

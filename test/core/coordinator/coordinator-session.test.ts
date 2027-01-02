@@ -15,6 +15,11 @@ import type {
   Subagent,
   TaskStatus,
 } from '../../../src/agents/types.js';
+import {
+  checkTaskChoice,
+  checkTaskRelease,
+} from '../../../src/core/coordination/coordination-state.js';
+import { transferRefusal } from '../../../src/core/coordination/task-transfer.js';
 import { Coordinator } from '../../../src/core/coordinator.js';
 import { identifyProcess } from '../../../src/persistence/process.js';
 import { StateStore } from '../../../src/persistence/store.js';
@@ -446,6 +451,23 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
         await first;
         const originalId = rows()[0]!.id;
         await appears('list-1.json');
+        const unlisted = /has not listed a command/;
+
+        await eventually(
+          t.signal,
+          'the unlisted command',
+          () => coordinator.snapshot.unlistedCommands.length === 1,
+        );
+
+        assert.deepEqual(coordinator.snapshot.backgroundCommands, []);
+
+        assert.throws(
+          () => checkTaskRelease(coordinator.snapshot, true),
+          unlisted,
+        );
+
+        assert.throws(() => checkTaskChoice(coordinator.snapshot), unlisted);
+        assert.match(transferRefusal(coordinator.snapshot)!, unlisted);
 
         await write('list-reply-1.json', {
           result: {
@@ -471,6 +493,7 @@ describe('Codex brew events keep the coordinator active after its reply', () => 
         );
 
         assert.equal(coordinator.snapshot.phase, 'idle');
+        assert.deepEqual(coordinator.snapshot.unlistedCommands, []);
 
         assert.deepEqual(
           coordinator.snapshot.backgroundCommands.map(

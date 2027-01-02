@@ -98,6 +98,79 @@ for (const gone of [false, true])
     },
   );
 
+test('an ended turn’s commands stay unlisted until a list read settles them', async () => {
+  const f = await controlledFixture();
+
+  const unlisted = () =>
+    f.events
+      .flatMap((e) => (e.type === 'unlisted-commands' ? [e.commands] : []))
+      .map((commands) => commands.map(({ description }) => description));
+
+  try {
+    const first = f.session.send('first');
+    await f.written('turn-1.json');
+    await f.emit(commandFrame('done'), commandFrame('live'), turnFrame());
+    await first;
+    await f.written('list-1.json');
+    const both = ['provisional done', 'provisional live'];
+    assert.deepEqual(unlisted(), [both]);
+    // a second read over the same commands adds nothing
+    const second = f.session.send('second');
+    await f.written('turn-2.json');
+    await f.emit(turnFrame('turn-2'));
+    await second;
+    await f.written('list-2.json');
+    assert.deepEqual(unlisted(), [both]);
+    await f.emit(commandFrame('done', 'turn-1', 'native-thread', 'completed'));
+    assert.deepEqual(unlisted().at(-1), ['provisional live']);
+    // one of the two reads coming back empty leaves the other looking
+    await f.reply(1, { result: terminals() });
+    assert.deepEqual(unlisted().at(-1), ['provisional live']);
+    // a failed read settles nothing
+    await f.reply(2, { error: { code: -32000, message: 'no list' } });
+    assert.deepEqual(unlisted().at(-1), ['provisional live']);
+    assert.deepEqual(f.commands(), []);
+
+    assert.ok(
+      f.events.some((e) => e.type === 'notice' && e.text.includes('no list')),
+    );
+
+    const third = f.session.send('third');
+    await f.written('turn-3.json');
+    await f.emit(turnFrame('turn-3'));
+    await third;
+    await f.reply(3, { result: terminals() });
+    assert.deepEqual(unlisted().at(-1), []);
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
+test('an older list error leaves a newer list’s answer standing', async () => {
+  const f = await controlledFixture();
+
+  try {
+    const first = f.session.send('first');
+    await f.written('turn-1.json');
+    await f.emit(commandFrame('gone'), turnFrame());
+    await first;
+    await f.written('list-1.json');
+    const second = f.session.send('second');
+    await f.written('turn-2.json');
+    await f.emit(turnFrame('turn-2'));
+    await second;
+    await f.reply(2, { result: terminals() });
+    await f.reply(1, { error: { code: -32000, message: 'no list' } });
+
+    assert.deepEqual(
+      f.events.findLast((e) => e.type === 'unlisted-commands')?.commands,
+      [],
+    );
+  } finally {
+    await close(f.session, f.cwd);
+  }
+});
+
 test('Codex commands become brews only after their originating turn ends, timed from when they started', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const f = await controlledFixture();
@@ -143,6 +216,7 @@ test('Codex commands become brews only after their originating turn ends, timed 
         description: 'run the long command',
         status: 'running',
         startedAt: 10_000,
+        unlisted: { description: 'provisional long' },
       },
     ]);
 
@@ -221,6 +295,7 @@ test('a Codex brew listed on a later terminal page still becomes a brew', async 
         description: 'second page command',
         startedAt: Date.now(),
         status: 'running',
+        unlisted: { description: 'provisional late' },
       },
     ]);
   } finally {

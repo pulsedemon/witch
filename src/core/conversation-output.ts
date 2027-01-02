@@ -71,7 +71,7 @@ interface OutputHost {
 export class ConversationOutput {
   constructor(private readonly host: OutputHost) {}
 
-  readonly launchEvent = (
+  readonly sessionEvent = (
     event: Extract<
       AgentEvent,
       { type: 'request' | 'request-resolved' | 'requests-changed' | 'subagent' }
@@ -91,6 +91,16 @@ export class ConversationOutput {
               : requests.filter(({ id }) => id !== event.id),
       });
     }
+  };
+
+  /** the last command leaving the list can free a task release that was waiting on it. */
+  readonly unlisted = (commands: Snapshot['unlistedCommands']): void => {
+    if (!commands.length && !this.host.snapshot().unlistedCommands.length)
+      return;
+
+    this.host.publish({ unlistedCommands: commands });
+
+    if (!commands.length) this.host.backgroundChanged();
   };
 
   readonly background = (
