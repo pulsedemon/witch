@@ -100,8 +100,8 @@ test('a remote branch recreated while an earlier gone branch is pruned keeps its
   const result = await withGit(
     root,
     ['ls-remote'],
-    `
-writeFileSync(${JSON.stringify(probes)}, args.at(-1) + '\\n', { flag: 'a' });
+    `if (!args.includes('--get-url'))
+  writeFileSync(${JSON.stringify(probes)}, args.at(-1) + '\\n', { flag: 'a' });
 const listed = run(args);
 if (args.at(-1) === 'refs/heads/feat/a') {
   const pushed = run(['--git-dir', ${JSON.stringify(origin)}, 'update-ref', 'refs/heads/feat/b', ${JSON.stringify(tip)}]);
@@ -383,8 +383,8 @@ test("a remote's failed probe keeps its other gone branches without probing them
   const result = await withGit(
     root,
     ['ls-remote'],
-    `
-if (args.at(-1) === 'refs/heads/feat/x') process.exit(run(args).status ?? 1);
+    `if (args.includes('--get-url') || args.at(-1) === 'refs/heads/feat/x')
+  process.exit(run(args).status ?? 1);
 writeFileSync(${JSON.stringify(probes)}, args.join(' ') + '\\n', { flag: 'a' });
 process.stderr.write('unreachable\\n');
 process.exit(128);

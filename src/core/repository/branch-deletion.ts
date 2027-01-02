@@ -24,6 +24,7 @@ import {
   branchHeld,
   checkObjectId,
   commonDirectory,
+  gitIn,
   gitPath,
   sharedRepositorySetting,
   symbolicTarget,
@@ -34,6 +35,8 @@ import { branchTarget, headGit } from './branch-refs.js';
 import type { PullRequest } from './pull-requests.js';
 import { readRegisteredHead } from './registered-head.js';
 import type { RegisteredHead } from './registered-head.js';
+import { observationsBusy, upstreamUnseen } from './upstream-observation.js';
+import { RetryHeadLookup } from './head-retention.js';
 import { holdRef, transactRefs } from './ref-transaction.js';
 import { streamCommand } from './command.js';
 import { gitEnv } from './repository.js';
@@ -193,7 +196,7 @@ export async function blockingBranch(
 export async function holdMissingBranch(
   git: Git,
   name: string,
-  work: (common: string) => Promise<void>,
+  work: (common: string, held: Git) => Promise<void>,
   cleanupFailed: (directory: string, error: unknown) => void,
 ) {
   await git('check-ref-format', `refs/heads/${name}`);
@@ -235,7 +238,7 @@ export async function holdMissingBranch(
     if (refs === 'reftable')
       await symlink(join(common, 'reftable'), join(directory, 'reftable'));
 
-    await holdBranchName(git, directory, name, () => work(common));
+    await holdBranchName(git, directory, name, (held) => work(common, held));
   } finally {
     await rm(directory, { recursive: true, force: true }).catch(
       (error: unknown) => cleanupFailed(directory, error),
@@ -247,15 +250,18 @@ async function holdBranchName(
   git: Git,
   directory: string,
   name: string,
-  work: () => Promise<void>,
+  work: (held: Git) => Promise<void>,
 ) {
+  const held = (signal: AbortSignal) =>
+    gitIn(git.cwd, signal, undefined, git.env);
+
   let started = false;
 
   try {
-    await holdRef(git, directory, `verify refs/heads/${name}`, () => {
+    await holdRef(git, directory, `verify refs/heads/${name}`, (signal) => {
       started = true;
 
-      return work();
+      return work(held(signal));
     });
   } catch (error) {
     git.signal?.throwIfAborted();
@@ -268,11 +274,18 @@ async function holdBranchName(
     if (!blocker) throw error;
 
     // preparing a no-deref delete locks even a dangling symref across Git versions. the hold always aborts.
-    await holdRef(git, directory, `delete refs/heads/${blocker}`, async () => {
-      if (!(await siblingPresent(git, blocker))) throw error;
+    await holdRef(
+      git,
+      directory,
+      `delete refs/heads/${blocker}`,
+      async (signal) => {
+        const read = held(signal);
 
-      await work();
-    });
+        if (!(await siblingPresent(read, blocker))) throw error;
+
+        await work(read);
+      },
+    );
   }
 }
 
@@ -744,8 +757,10 @@ export async function deleteDirectBranch(
     approve,
     config,
     request,
+    observations = [],
   }: {
     request?: PullRequest;
+    observations?: string[];
     upstream?: string;
     tip?: string;
     base?: { head: string; branch: string; detached?: boolean };
@@ -862,6 +877,14 @@ export async function deleteDirectBranch(
 
     if (registered === false) return 'its branch or remote changed';
 
+    const markers = [
+      ...new Set([...observations, ...(registered?.observations ?? [])]),
+    ];
+
+    const observed = `an upstream was observed on ${branch}`;
+
+    if (!markers.every(upstreamUnseen)) return observed;
+
     if (
       upstream &&
       ((await read('for-each-ref', '--format=%(upstream)', ref)) !== upstream ||
@@ -920,13 +943,35 @@ export async function deleteDirectBranch(
 
     if (!(await reflog.unchanged())) return changedLog;
 
+    let busy: boolean;
+
+    try {
+      busy = await observationsBusy(markers);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+
+      if (
+        code &&
+        ['EMFILE', 'ENFILE', 'EAGAIN', 'ENOMEM', 'ENOSPC', 'EDQUOT'].includes(
+          code,
+        )
+      )
+        return new RetryHeadLookup(`upstream observation unavailable: ${code}`);
+
+      throw error;
+    }
+
     // last, so a worktree that takes the branch during the reflog reads still keeps it
     await checkWorktrees();
+
+    if (!markers.every(upstreamUnseen)) return observed;
+
+    if (busy) return new RetryHeadLookup('upstream observation is pending');
 
     return registered;
   };
 
-  let kept: string | undefined;
+  let kept: string | RetryHeadLookup | undefined;
 
   try {
     await transactRefs(
@@ -935,7 +980,7 @@ export async function deleteDirectBranch(
       async () => {
         const result = await check();
 
-        if (typeof result === 'string') {
+        if (typeof result === 'string' || result instanceof RetryHeadLookup) {
           kept = result;
 
           return false;
@@ -956,6 +1001,8 @@ export async function deleteDirectBranch(
     // a failed update-ref can return while the checks are still running
     prepared = undefined;
   }
+
+  if (kept instanceof RetryHeadLookup) throw kept;
 
   return kept;
 }

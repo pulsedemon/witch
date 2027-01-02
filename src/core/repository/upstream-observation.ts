@@ -1,21 +1,27 @@
 import { createHash } from 'node:crypto';
 import { constants, lstatSync } from 'node:fs';
 import { mkdir, rmdir, stat, type FileHandle } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { errorMessage } from '../../errors.js';
 import type { Repository, Run } from './repository.js';
 import { tryOpenLocked } from '../../persistence/lock.js';
 import { pullRequestIdentity, type PullRequest } from './pull-requests.js';
+import type { RestoredUpstream } from './registered-head.js';
 
-export function upstreamObservation(directory: string, request: PullRequest) {
+export function observationKey(request: PullRequest) {
   const reference = pullRequestIdentity(request);
 
-  if (reference)
-    return join(
-      directory,
-      'witch-upstream-seen.' +
-        createHash('sha256').update(reference).digest('hex'),
-    );
+  if (reference) return createHash('sha256').update(reference).digest('hex');
+}
+
+export const observationPath = (directory: string, key: string) =>
+  join(directory, 'witch-upstream-seen.' + key);
+
+export function upstreamObservation(directory: string, request: PullRequest) {
+  const key = observationKey(request);
+
+  if (key) return observationPath(directory, key);
 }
 
 /** made without the lock, so it can appear while a fallback holds one. */
@@ -41,33 +47,166 @@ const mark = (path: string) =>
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   });
 
-export const lockUpstreamObservation = (marker: string) =>
+/** the lock needs no content writes. keep the inode even if another account owns it. */
+export async function lockUpstreamObservation(marker: string) {
+  const file = marker + '.lock';
+  const flags = constants.O_RDONLY | constants.O_NOFOLLOW;
+
+  try {
+    return await tryOpenLocked(file, flags);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+
+  const directory = await stat(dirname(marker));
+  const mode = 0o600 | ((directory.mode & 0o022) << 1);
+  let lock: FileHandle | undefined;
+
+  try {
+    lock = await tryOpenLocked(
+      file,
+      flags | constants.O_CREAT | constants.O_EXCL,
+      { mode },
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+
+    return tryOpenLocked(file, flags);
+  }
+
+  if (lock && mode !== 0o600) {
+    try {
+      // a restrictive umask can remove read access for other Git writers.
+      await lock.chmod(mode);
+    } catch (error) {
+      await lock.close();
+
+      throw error;
+    }
+  }
+
+  return lock;
+}
+
+/** refs exists even when a full disk prevents creating the first per-pr lock. */
+const lockRefs = (marker: string, shared: boolean) =>
   tryOpenLocked(
-    marker + '.lock',
-    constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW,
-    { mode: 0o600 },
+    join(dirname(marker), 'refs'),
+    constants.O_RDONLY | constants.O_DIRECTORY,
+    { shared },
   );
+
+export async function unrecordedObservation(marker: string) {
+  const refs = await lockRefs(marker, false);
+
+  if (!refs) return true;
+
+  await refs.close();
+
+  return false;
+}
+
+export async function observationsBusy(markers: string[]) {
+  if (!markers.length) return false;
+
+  for (const marker of markers) {
+    const lock = await lockUpstreamObservation(marker);
+
+    if (!lock) return true;
+
+    await lock.close();
+  }
+
+  return unrecordedObservation(markers[0]!);
+}
+
+interface Publication {
+  key: string;
+  ref?: string;
+}
+
+interface Unclassified {
+  upstream: string;
+  before?: Publication;
+  invalidated: boolean;
+}
 
 interface TrackingSample {
   branch: string;
   commit: string;
   common?: string;
-  /** device and inode of the common directory `identity` was seen in. */
   directory?: string;
+  carried?: { directory: string; identities: Set<string> };
   firstRead: number;
-  tracked: boolean;
-  identity?: string;
+  source: 'independent' | 'restored' | 'unset' | Unclassified;
+  last?: Publication;
+  tentative: Map<string, Unclassified[]>;
+  admitted: Set<string>;
   recorded?: string;
+}
+
+/** porcelain can omit either prefix and can shorten a remote HEAD to its parent. */
+function spells(ref: string, name: string) {
+  const short = ref.slice('refs/remotes/'.length);
+
+  return (
+    name === ref ||
+    name === ref.slice('refs/'.length) ||
+    name === short ||
+    name + '/HEAD' === short
+  );
+}
+
+/** a same-tip restore can move to the archive between status and confirmation. */
+function explained(
+  { upstream, before, invalidated }: Unclassified,
+  restored?: RestoredUpstream,
+): boolean {
+  if (!restored?.key) return false;
+
+  const keys = [...(restored.earlier ?? []), restored.key];
+  const start = before ? keys.indexOf(before.key) : 0;
+
+  return keys.slice(Math.max(0, start)).some((key) => {
+    if (key === before?.key && invalidated) return false;
+
+    const ref =
+      (key === before?.key ? before.ref : undefined) ??
+      (key === restored.key ? restored.ref : undefined);
+
+    if (ref) return spells(ref, upstream);
+
+    // without a binding, only a name impossible for this branch rules out a restore.
+    const suffix = '/' + restored.branch;
+
+    return upstream.endsWith(suffix) || (upstream + '/HEAD').endsWith(suffix);
+  });
+}
+
+function bind(sample: TrackingSample, identity: string) {
+  const { source } = sample;
+
+  if (source === 'independent') sample.admitted.add(identity);
+  else if (typeof source === 'object' && !sample.admitted.has(identity)) {
+    const pending = sample.tentative.get(identity) ?? [];
+
+    if (pending.some((seen) => isDeepStrictEqual(seen, source))) return;
+
+    pending.push(source);
+    sample.tentative.set(identity, pending);
+  }
 }
 
 interface PendingObservation {
   request: PullRequest;
   lock?: FileHandle;
+  refs?: FileHandle;
   failure?: string;
 }
 
 export class UpstreamObservations {
   private readonly observations = new Set<string>();
+  private readonly invalidated = new Set<string>();
   /** keyed by marker, since two clones can each await one for the same PR. */
   private readonly pending = new Map<string, PendingObservation>();
   private tracking?: TrackingSample;
@@ -80,39 +219,136 @@ export class UpstreamObservations {
   ) {}
 
   observed(identity: string): boolean {
-    return this.observations.has(identity);
+    return (
+      this.observations.has(identity) ||
+      !!this.tracking?.admitted.has(identity) ||
+      !!this.tracking?.carried?.identities.has(identity) ||
+      !!this.tracking?.tentative.has(identity)
+    );
   }
 
   async sample(
     repository: Repository | undefined,
     firstRead: number,
     known?: PullRequest,
+    restored?: RestoredUpstream | 'unknown',
   ): Promise<boolean> {
     if (!repository) return false;
 
     const { branch, commit, upstream } = repository;
-    const tracked = upstream !== undefined;
-    let current = this.tracking?.branch === branch ? this.tracking : undefined;
 
-    if (
-      !branch ||
-      branch === 'HEAD' ||
-      !commit ||
-      (!tracked && (!current?.identity || current.recorded))
-    ) {
+    if (!branch || branch === 'HEAD' || !commit) {
       this.tracking = undefined;
 
       return false;
     }
 
-    if (current?.commit !== commit) {
-      const identity = tracked ? undefined : current?.identity;
-      const directory = identity && current?.directory;
-      current = { branch, commit, firstRead, tracked, identity, directory };
-    } else current.tracked = tracked;
+    const sample = this.tracking?.branch === branch ? this.tracking : undefined;
 
-    if (tracked && known?.state === 'OPEN' && known.branch === branch)
-      current.identity ??= pullRequestIdentity(known);
+    const current: TrackingSample =
+      sample?.commit === commit
+        ? sample
+        : {
+            branch,
+            commit,
+            firstRead,
+            source: 'unset',
+            tentative: new Map(),
+            admitted: new Set(),
+          };
+
+    // cleanup can restore tracking before the first status at the new tip.
+    if (
+      sample &&
+      sample !== current &&
+      (!upstream || sample.source === 'unset')
+    ) {
+      if (sample.recorded) sample.admitted.delete(sample.recorded);
+
+      if (sample.directory)
+        current.carried = {
+          directory: sample.directory,
+          identities: sample.admitted,
+        };
+      else {
+        current.carried = sample.carried;
+        current.admitted = sample.admitted;
+      }
+    }
+
+    let refresh = false;
+
+    const matched =
+      restored &&
+      restored !== 'unknown' &&
+      restored.branch === branch &&
+      restored.commit === commit
+        ? restored
+        : undefined;
+
+    const key = matched?.key;
+
+    const publication = key
+      ? {
+          key,
+          ref:
+            matched?.ref ??
+            (current.last?.key === key ? current.last.ref : undefined),
+        }
+      : undefined;
+
+    if (restored && (!matched || matched.changed)) {
+      const before = publication ?? current.last;
+
+      if (upstream)
+        current.source = {
+          upstream,
+          before,
+          invalidated: !!before && this.invalidated.has(before.key),
+        };
+      else {
+        current.source = 'unset';
+
+        if (before) this.invalidated.add(before.key);
+      }
+    } else {
+      // resolve the earlier sighting before an unset invalidates this restoration.
+      for (const [identity, pending] of current.tentative) {
+        if (pending.some((seen) => !explained(seen, matched))) {
+          current.admitted.add(identity);
+          refresh = true;
+        }
+      }
+
+      current.tentative.clear();
+      current.last = publication;
+
+      if (key && (!upstream || upstream !== matched?.upstream))
+        this.invalidated.add(key);
+
+      current.source = !upstream
+        ? 'unset'
+        : key && !this.invalidated.has(key)
+          ? 'restored'
+          : 'independent';
+    }
+
+    if (known?.state === 'OPEN' && known.branch === branch) {
+      const identity = pullRequestIdentity(known);
+
+      if (identity) bind(current, identity);
+    }
+
+    if (
+      !upstream &&
+      !current.tentative.size &&
+      !current.admitted.size &&
+      !current.carried?.identities.size
+    ) {
+      this.tracking = undefined;
+
+      return false;
+    }
 
     this.tracking = current;
 
@@ -130,10 +366,11 @@ export class UpstreamObservations {
           const { dev, ino } = await stat(common, { bigint: true });
           const directory = `${dev}:${ino}`;
 
-          // another clone can be at the watched path by now
-          if (current.directory && current.directory !== directory)
-            current.identity = undefined;
+          if (current.carried?.directory === directory)
+            for (const identity of current.carried.identities)
+              current.admitted.add(identity);
 
+          current.carried = undefined;
           current.directory = directory;
           current.common = common;
 
@@ -144,7 +381,7 @@ export class UpstreamObservations {
       }
     }
 
-    return false;
+    return refresh;
   }
 
   record(
@@ -157,11 +394,9 @@ export class UpstreamObservations {
 
     if (
       this.closed ||
-      !sample?.common ||
+      !sample ||
       !identity ||
       request.state === 'CLOSED' ||
-      (sample.identity !== identity &&
-        (!sample.tracked || request.state !== 'OPEN')) ||
       sample.branch !== request.branch ||
       sample.commit !== snapshot?.commit ||
       sample.branch !== snapshot?.branch ||
@@ -169,11 +404,14 @@ export class UpstreamObservations {
     )
       return;
 
+    if (request.state === 'OPEN') bind(sample, identity);
+
+    if (!sample.common || !sample.admitted.has(identity)) return;
+
     const marker = upstreamObservation(sample.common, request);
 
     if (!marker || sample.recorded === identity) return;
 
-    sample.identity = identity;
     sample.recorded = identity;
     this.observations.add(identity);
 
@@ -192,10 +430,19 @@ export class UpstreamObservations {
 
           try {
             await mark(intent);
-          } finally {
-            // a full disk can still lock an existing file, which stops a fallback until a retry can write
-            pending.lock ??= await lockUpstreamObservation(marker);
+          } catch (error) {
+            pending.lock ??= await lockUpstreamObservation(marker).catch(
+              () => undefined,
+            );
+
+            if (!pending.lock) pending.refs ??= await lockRefs(marker, true);
+
+            throw error;
           }
+
+          await pending.refs?.close();
+          pending.refs = undefined;
+          pending.lock ??= await lockUpstreamObservation(marker);
 
           if (!pending.lock) continue;
 
@@ -227,6 +474,7 @@ export class UpstreamObservations {
     const errors = [];
 
     for (const pending of this.pending.values()) {
+      await pending.refs?.close();
       await pending.lock?.close();
 
       errors.push(

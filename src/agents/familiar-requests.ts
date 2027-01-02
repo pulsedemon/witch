@@ -74,10 +74,14 @@ class FamiliarRequests {
     }
 
     if (!request && action.kind === 'familiar-request') {
+      const forwardedId = `familiar/${this.run}/${id}`;
+
       request = {
         shown: {
           ...action.request,
-          id: `familiar/${this.run}/${id}`,
+          id: forwardedId,
+          // the UI matches requests by instance alone, so a familiar's own value could collide with another request's
+          instance: forwardedId,
           replyAsPrompt: false,
           survivesTurn: true,
           ...(this.independent && { replayed: true }),

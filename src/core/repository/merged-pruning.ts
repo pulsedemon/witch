@@ -7,9 +7,13 @@ import {
 } from './branch-deletion.js';
 import { branchInOperation, worktreeNames } from './branch-operations.js';
 import { hasBranchConfig } from './branch-refs.js';
-import { fetchRemote, isFetchRefConflict } from './checkout-git.js';
+import { fetchRemote, gitIn, isFetchRefConflict } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
-import { goneUpstreams, pruneChecks } from './head-retention.js';
+import {
+  goneUpstreams,
+  pruneChecks,
+  RetryHeadLookup,
+} from './head-retention.js';
 import type { headRetention } from './head-retention.js';
 import { failing } from './merged-leftovers.js';
 import type { PullRequest } from './pull-requests.js';
@@ -51,6 +55,19 @@ export async function reconcilePruning(
   else noteDeletion(progress, name);
 }
 
+/** runs to completion once started, since stopping it when the hold is lost would leave unknown whether the section went. */
+async function removeSection(git: Git, held: Git, name: string) {
+  held.signal?.throwIfAborted();
+
+  // on cancellation, SIGKILL would leave config.lock behind
+  const write = gitIn(git.cwd, git.signal, undefined, git.env, {
+    killSignal: 'SIGTERM',
+    killGraceMs: 250,
+  });
+
+  await write('config', '--remove-section', `branch.${name}`);
+}
+
 export async function recordPruned(
   git: Git,
   progress: MergeCleanup,
@@ -65,15 +82,15 @@ export async function recordPruned(
       await holdMissingBranch(
         git,
         name,
-        async (common) => {
-          if (await siblingPresent(git, name)) skipped = recreated(name);
+        async (common, held) => {
+          if (await siblingPresent(held, name)) skipped = recreated(name);
           else if (
             (await branchInOperation(common, name)) ||
-            (await worktreeNames(git, `refs/heads/${name}`)) ||
+            (await worktreeNames(held, `refs/heads/${name}`)) ||
             (await branchInOperation(common, name))
           )
             skipped = `a worktree holds branch ${name}, so its config stayed`;
-          else await git('config', '--remove-section', `branch.${name}`);
+          else await removeSection(git, held, name);
 
           settled = true;
         },
@@ -231,7 +248,8 @@ export async function pruneMerged(
 
       if (kept) throw new Error(kept);
     } catch (error) {
-      if (error === signal?.reason) throw error;
+      if (error === signal?.reason || error instanceof RetryHeadLookup)
+        throw error;
 
       const current = await siblingPresent(git, name).catch(
         (lookup: unknown) => {

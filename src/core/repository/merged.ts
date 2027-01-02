@@ -71,15 +71,22 @@ import { failing, list, removeLeftovers } from './merged-leftovers.js';
 import {
   keepUnpublished,
   publishRegisteredUpstream,
-  rememberUpstream,
+  registeredUpstreamProblem,
   suppressObservedUpstream,
 } from './merged-upstream.js';
 import { pruneMerged, reconcilePruning } from './merged-pruning.js';
 import type { PlanRemoval } from './merged-plans.js';
-import { arrived, atSwitch, resumable, resumeCheck } from './merged-switch.js';
+import {
+  arrived,
+  atSwitch,
+  reportingBuild,
+  resumable,
+  resumeCheck,
+  unconfirmedSteps,
+} from './merged-switch.js';
 import type { Conversation } from '../state.js';
 import { fetchPinnedBase } from './pinned-fetch.js';
-import { readRegisteredHead, type RegisteredHead } from './registered-head.js';
+import type { RegisteredHead } from './registered-head.js';
 import { gitHubRepository, type PullRequest } from './pull-requests.js';
 
 export interface MergeCleanup {
@@ -159,18 +166,21 @@ export async function runMergeCleanup(
   try {
     const reported = progress.result;
 
-    const outcome = await cleanUpMerge(
-      cwd,
-      pullRequest,
-      async () => {
-        const peer = await peerTurnIn(store, id, cwd, signal);
+    const held = async (root: string) => {
+      const peer = await peerTurnIn(store, id, root, signal);
 
-        if (peer) progress.deferred = peer;
+      if (peer) progress.deferred = peer;
 
-        return !!peer;
-      },
-      { signal, progress, closing: options.closing },
-    );
+      return peer;
+    };
+
+    const outcome =
+      reportingBuild(progress) ??
+      (await cleanUpMerge(cwd, pullRequest, async () => !!(await held(cwd)), {
+        signal,
+        progress,
+        closing: options.closing,
+      }));
 
     if (typeof outcome !== 'object') return outcome ?? false;
 
@@ -188,24 +198,30 @@ export async function runMergeCleanup(
 
       const text = await refreshInstall(install, pullRequest.base, undefined, {
         pullRequest: pullRequest.url,
+        mergeCommit: pullRequest.mergeCommit,
         signal,
         closing: options.closing,
         progress: refresh,
-        held: () => peerTurnIn(store, id, install, signal),
+        held: () => held(install),
         notice,
       });
+
+      if (refresh.built && !refresh.result) {
+        progress.deferred ??= "Witch's checkout is busy";
+
+        return 'retry';
+      }
 
       options.installNotice(
         pullRequest.base,
         text,
-        refresh.built ? 'built' : refresh.retrying ? 'failed' : 'skipped',
+        refresh.built ? 'built' : (refresh.retrying ?? 'skipped'),
       );
     }
 
     signal.throwIfAborted();
 
-    // a completed build interrupted during reporting still owes its revision notice
-    return !progress.install?.built || !!progress.install.result;
+    return true;
   } catch (error) {
     if (error !== signal.reason) {
       if (isFetchRefConflict(error)) {
@@ -241,46 +257,6 @@ export async function runMergeCleanup(
 
     return true;
   }
-}
-
-/** the steps an interrupted cleanup's progress doesn't record as done, in the order cleanup runs them. */
-function unconfirmedSteps(
-  { branch, base }: PullRequest,
-  progress: MergeCleanup,
-  install?: string,
-): string[] {
-  const steps: string[] = [];
-
-  // a finished cleanup did all of its own steps, and one off the merged branch never moves or prunes
-  if (!progress.result) {
-    if (!progress.left && !progress.moved)
-      steps.push(
-        progress.detached
-          ? `detaching at ${progress.detached}`
-          : `switching to ${base}`,
-      );
-
-    if (
-      !progress.deleted ||
-      progress.unset === undefined ||
-      !progress.plans?.done
-    )
-      steps.push(`deleting ${branch} with its config and plans`);
-
-    if (progress.left ? progress.left === 'base' : !progress.pull?.done)
-      steps.push(`fast-forwarding ${base}`);
-
-    if (!progress.left) steps.push('pruning merged branches');
-  }
-
-  // without install progress, cleanup stopped before checking whether the rebuild applies
-  if (progress.install) {
-    if (!progress.install.built && !progress.install.recorded)
-      steps.push("updating and rebuilding Witch's checkout");
-  } else if (install)
-    steps.push("whether Witch's checkout needs updating and rebuilding");
-
-  return steps;
 }
 
 /** why another conversation holds `cwd`'s checkout, or nothing: its turn runs there, or a record that could be one is unreadable. */
@@ -379,28 +355,15 @@ export async function cleanUpMerge(
         progress,
       );
 
-    let keepReason = progress.upstreamChanged
-      ? 'its upstream changed'
-      : undefined;
-
-    if (!resumable(progress) && !progress.deleted && !progress.tracked) {
-      const { branch, commit } = pullRequest;
-
-      const binding = await readRegisteredHead(
-        git,
-        branch,
-        commit,
-        pullRequest,
-        progress.openedAt === undefined ? 'fresh' : 'registered',
-      ).catch(stopped);
-
-      if (binding === false) keepReason = 'its branch or remote changed';
-      else if (binding) rememberUpstream(progress, branch, binding);
-    }
+    const keepReason = await registeredUpstreamProblem(
+      git,
+      pullRequest,
+      progress,
+    ).catch(stopped);
 
     if (keepReason && !progress.deleted) {
       if (await branchExists(git, pullRequest.branch).catch(stopped))
-        return keepBranch(pullRequest, keepReason);
+        return keepBranch(pullRequest, keepReason, progress);
 
       progress.deleted = [];
     }
@@ -1323,6 +1286,8 @@ async function cleanLeft(
 
           if (reason) return keepBranch(pullRequest, reason);
         } catch (error) {
+          if (error instanceof RetryHeadLookup) throw error;
+
           if (error !== signal?.reason)
             throw new Error(
               `#${number} merged: ${place()}, but ${branch} wasn't deleted: ${errorMessage(error)}`,

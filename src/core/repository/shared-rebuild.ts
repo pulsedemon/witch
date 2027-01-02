@@ -17,11 +17,13 @@ import { FetchRefConflict, isFetchRefConflict } from './checkout-git.js';
 
 const attemptSchema = z.object({
   id: z.uuid(),
+  base: z.string().optional(),
 });
 
 const resultSchema = z.object({
   text: z.string(),
   built: z.boolean(),
+  head: z.string().optional(),
   retrying: z.boolean().optional(),
 });
 
@@ -87,7 +89,7 @@ async function waitForResult(
   receipt: FileHandle,
   path: string,
   signal?: AbortSignal,
-): Promise<RebuildResult> {
+): Promise<z.infer<typeof receiptSchema>> {
   let ended = false;
 
   for (;;) {
@@ -103,18 +105,7 @@ async function waitForResult(
 
     const text = buffer.toString('utf8', 0, bytesRead);
 
-    if (text.endsWith('\n')) {
-      const outcome = receiptSchema.parse(JSON.parse(text));
-
-      if ('error' in outcome) {
-        if (outcome.interrupted) throw new InterruptedRebuild(outcome.error);
-        if (outcome.fetchRefConflict) throw new FetchRefConflict(outcome.error);
-
-        throw new Error(outcome.error);
-      }
-
-      return outcome.result;
-    }
+    if (text.endsWith('\n')) return receiptSchema.parse(JSON.parse(text));
 
     if (ended)
       throw new Error(
@@ -131,6 +122,8 @@ export async function sharedRebuild(
   directory: string,
   rebuild: () => Promise<RebuildResult>,
   {
+    base,
+    accept,
     signal,
     closing,
     waiting,
@@ -138,6 +131,10 @@ export async function sharedRebuild(
     record,
     settle,
   }: {
+    base?: string;
+    /** false releases the receipt so the caller can seek a fresh attempt. */
+    accept?(result: RebuildResult | undefined): Promise<boolean>;
+
     signal?: AbortSignal;
     /** Witch's close, after which an interrupted attempt publishes its receipt without waiting for admission. */
     closing?: AbortSignal;
@@ -150,7 +147,7 @@ export async function sharedRebuild(
 
     settle?(): Promise<void>;
   },
-): Promise<RebuildResult> {
+): Promise<RebuildResult | undefined> {
   const state = join(directory, 'witch-rebuild.json');
   const pathFor = (id: string) => join(directory, `witch-rebuild-${id}.json`);
   let lock: FileHandle | undefined;
@@ -182,7 +179,7 @@ export async function sharedRebuild(
 
   return completion.result;
 
-  async function perform(): Promise<RebuildResult> {
+  async function perform(): Promise<RebuildResult | undefined> {
     let attempt: Attempt;
     let joined = false;
 
@@ -211,7 +208,7 @@ export async function sharedRebuild(
           await rm(state, { force: true });
         }
 
-        attempt = { id: randomUUID() };
+        attempt = { id: randomUUID(), base };
         const path = pathFor(attempt.id);
         receipt = await open(path, 'wx+', 0o600);
         created = path;
@@ -227,8 +224,29 @@ export async function sharedRebuild(
 
     if (joined) {
       waiting();
+      const path = pathFor(attempt.id);
 
-      return await waitForResult(receipt, pathFor(attempt.id), signal);
+      if (attempt.base !== base) {
+        while (await rebuilding(path)) await pause(signal);
+
+        return;
+      }
+
+      const outcome = await waitForResult(receipt, path, signal);
+      signal?.throwIfAborted();
+
+      if (
+        accept &&
+        !(await accept('result' in outcome ? outcome.result : undefined))
+      )
+        return;
+
+      if ('result' in outcome) return outcome.result;
+
+      if (outcome.interrupted) throw new InterruptedRebuild(outcome.error);
+      if (outcome.fetchRefConflict) throw new FetchRefConflict(outcome.error);
+
+      throw new Error(outcome.error);
     }
 
     let outcome: z.infer<typeof receiptSchema>;

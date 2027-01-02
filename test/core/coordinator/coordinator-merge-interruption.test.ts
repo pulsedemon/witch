@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { constants, watch } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
 import { promisify } from 'node:util';
@@ -399,17 +399,16 @@ test('a busy continuation after interrupted revision reporting waits without cac
   );
 
   try {
+    const before = notices(coordinator);
+
     assert.equal(
       await coordinator.cleanUpMerge(pullRequest(tip), install, progress),
-      false,
+      'retry',
     );
 
     assert.equal(progress.install?.result, undefined);
-
-    assert.equal(
-      notices(coordinator).at(-1),
-      `Witch's checkout at ${install} is busy, so it wasn't rebuilt.`,
-    );
+    assert.deepEqual(notices(coordinator), before);
+    assert.match(progress.deferred!, /busy/);
   } finally {
     await lock.close();
   }
@@ -426,6 +425,72 @@ test('a busy continuation after interrupted revision reporting waits without cac
 
   assert.deepEqual(refreshSteps(await commands()), ['install', 'build']);
 });
+
+test.for(['shared', 'separate'])(
+  'a resumed report names the unconfirmed revision after a switch in a %s install',
+  async (kind, t) => {
+    const { coordinator, install, expectedHead, tip, entered, commands } =
+      await interruptedCleanup('report', t.onTestFinished, kind === 'separate');
+
+    const revision = await git(install, 'rev-parse', '--short', expectedHead);
+
+    const repository = {
+      snapshot: repositoryRead({ pullRequest: pullRequest(tip) }),
+      subscribe: () => () => {},
+      unfollow: () => {},
+    };
+
+    const cleanup = coordinator.cleanUpMerge.bind(coordinator);
+    const finished = Promise.withResolvers<void>();
+
+    coordinator.cleanUpMerge = async (...args) => {
+      try {
+        const result = await cleanup(...args);
+
+        if (result === 'interrupted') {
+          await git(install, 'switch', '-c', 'other');
+          await writeFile(join(install, 'edit'), 'keep');
+          await git(install, 'add', 'edit');
+
+          repository.snapshot = repositoryRead(
+            kind === 'shared'
+              ? { branch: 'other', staged: 1 }
+              : { branch: 'HEAD' },
+          );
+        } else {
+          assert.equal(result, true);
+          finished.resolve();
+        }
+
+        return result;
+      } catch (error) {
+        finished.reject(error);
+
+        throw error;
+      }
+    };
+
+    t.onTestFinished(watchMerges(repository, coordinator, install));
+    await entered();
+    await coordinator.interrupt();
+    await finished.promise;
+
+    assert.equal(
+      notices(coordinator).at(-1),
+      `Witch built ${revision}, but the checkout changed. The build is unconfirmed. Witch will try again.`,
+    );
+
+    assert.deepEqual(refreshSteps(await commands()), ['install', 'build']);
+    assert.equal(await git(install, 'branch', '--show-current'), 'other');
+    assert.equal(await git(install, 'show', ':edit'), 'keep');
+
+    assert.ok(
+      (await readdir(join(install, '.git'))).some((name) =>
+        name.startsWith('witch-refresh-pending.'),
+      ),
+    );
+  },
+);
 
 function deletion([tool, command, option, extra]: string[]): boolean {
   return (

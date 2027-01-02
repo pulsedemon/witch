@@ -7,9 +7,9 @@ import {
   retryRefresh,
 } from './install-refresh.js';
 import { peerTurnIn } from './merged.js';
-import { resumable } from './merged-switch.js';
+import { reportingBuild, resumable } from './merged-switch.js';
 import type { MergeCleanup } from './merged.js';
-import type { Repository, RepositoryWatch } from './repository.js';
+import type { RepositoryWatch } from './repository.js';
 import { pullRequestIdentity, type PullRequest } from './pull-requests.js';
 
 const changedState =
@@ -95,9 +95,8 @@ export function busy(
 
 /**
  * each merged head keeps its own progress and retry schedule after the checkout leaves its branch.
- * cleanup waits for an idle, unpaused conversation with no automatic work and a checkout without staged changes, tracked
- * modifications or conflicts. recorded install retries use the same conversation checks but assess the install checkout
- * independently.
+ * checkout changes wait for an idle, unpaused conversation and a clean checkout. outstanding reports and recorded
+ * install retries use the same conversation checks but assess the install checkout independently.
  */
 export function watchMerges(
   repository: Pick<RepositoryWatch, 'snapshot' | 'subscribe' | 'unfollow'> &
@@ -132,9 +131,6 @@ export function watchMerges(
 
     return !conversation || phase === 'starting' || phase === 'closing';
   };
-
-  const gate = (status: Repository | undefined) =>
-    busy(coordinator) ?? (status && changed(status) ? editedState : undefined);
 
   const tell = (merge: Merge, { number }: PullRequest, reason: string) => {
     if (stopped || unsaveable() || merge.told?.has(reason)) return;
@@ -206,7 +202,9 @@ export function watchMerges(
     const due = (candidate: PullRequest) =>
       candidate.state === 'MERGED' && !merges.get(key(candidate))?.settled;
 
-    const reason = gate(status);
+    const blocked = busy(coordinator);
+    const edited = status && changed(status);
+    let pullRequest: PullRequest | undefined;
 
     for (const [id, merge] of merges) {
       if (!merge.held) continue;
@@ -229,23 +227,25 @@ export function watchMerges(
 
       if (merge?.waiting || merge?.running) continue;
 
+      const reason =
+        blocked ??
+        (edited && !reportingBuild(merge?.continuation?.progress)
+          ? editedState
+          : undefined);
+
       if (reason && !unsaveable()) {
         if (!merge) merges.set(key(candidate), (merge = {}));
 
         hold(merge, reason);
-      } else if (merge) release(merge);
+      } else {
+        if (merge) release(merge);
+
+        if (!reason) pullRequest ??= candidate;
+      }
     }
 
     for (const [id, merge] of merges)
       if (merge.held?.due) tell(merge, candidates.get(id)!, merge.held.reason);
-
-    if (reason) return;
-
-    const pullRequest = [...candidates.values()].find((candidate) => {
-      const merge = merges.get(key(candidate));
-
-      return due(candidate) && !merge?.waiting;
-    });
 
     if (!pullRequest) return;
 
@@ -401,7 +401,7 @@ export function watchMerges(
    */
   const refresh = async () => {
     // the session checkout's own changes say nothing about the install checkout
-    if (!install || refreshing || gate(undefined) || unsaveable()) return;
+    if (!install || refreshing || busy(coordinator) || unsaveable()) return;
 
     refreshing = true;
 
@@ -409,7 +409,7 @@ export function watchMerges(
       const base = await due(install, probing.signal).catch(() => undefined);
       const { conversation } = coordinator.snapshot;
 
-      if (!base || !conversation || stopped || gate(undefined)) return;
+      if (!base || !conversation || stopped || busy(coordinator)) return;
 
       let built = false;
 
@@ -419,9 +419,9 @@ export function watchMerges(
             install,
             base,
             signal,
-            (text) => {
-              built = true;
-              coordinator.installNotice(base, text, 'built');
+            (text, outcome) => {
+              built = outcome === 'built';
+              coordinator.installNotice(base, text, outcome);
             },
             {
               held: () => peerTurnIn(store, conversation.id, install, signal),

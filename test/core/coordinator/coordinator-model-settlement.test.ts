@@ -566,7 +566,7 @@ test('Escape during an exhaustion activation save holds queued input for manual 
   const sending = coordinator.send('First');
 
   try {
-    await within(saving.promise, 2000, 'destination activation');
+    await within(saving.promise, 'destination activation');
     await coordinator.send('Queued');
     const stopping = coordinator.interrupt();
     release.resolve();

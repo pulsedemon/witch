@@ -577,7 +577,13 @@ export async function deletePullRequestBranch(
     git,
     branch,
     commit,
-    { upstream: tracked.upstream, ...retained, approve, request },
+    {
+      upstream: tracked.upstream,
+      ...retained,
+      approve,
+      request,
+      observations: upstreamWritten?.observations,
+    },
     (registered) => {
       locked = true;
 
