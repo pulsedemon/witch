@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
+import type { ChildProcess } from 'node:child_process';
+import { subscribe, unsubscribe } from 'node:diagnostics_channel';
+import { once } from 'node:events';
 import { chmod, readFile, readlink, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
+import type { TestContext } from 'vitest';
 import { quote } from '../../../src/shell.js';
+import * as operations from '../../../src/core/repository/branch-operations.js';
 import { gitIn } from '../../../src/core/repository/checkout-git.js';
+import * as commands from '../../../src/core/repository/command.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import {
@@ -54,6 +60,189 @@ async function deletedSibling(branch = name, fixture = merged) {
 
   return { root, checkout, progress };
 }
+
+function beforeConfigRemoval(probe: () => Promise<void>) {
+  const run = commands.runCommand;
+
+  vi.spyOn(commands, 'runCommand').mockImplementation(
+    async (command, args, options, input) => {
+      if (args[1] === '--remove-section') await probe();
+
+      return run(command, args, options, input);
+    },
+  );
+}
+
+/** stops the Git process holding the branch ref and waits for it to close. */
+function refHolder(t: TestContext, checkout: string) {
+  let holder: ChildProcess | undefined;
+
+  const observe = (event: unknown) => {
+    const { process: child, options } = event as {
+      process: ChildProcess;
+      options: { cwd?: string };
+    };
+
+    if (options.cwd === checkout && child.spawnargs.includes('update-ref'))
+      holder = child;
+  };
+
+  const channel = 'tracing:child_process.spawn:start';
+  subscribe(channel, observe);
+
+  t.onTestFinished(() => {
+    unsubscribe(channel, observe);
+  });
+
+  return async () => {
+    assert.ok(holder);
+    const closed = once(holder, 'close');
+    assert.ok(holder.kill('SIGTERM'));
+    await closed;
+  };
+}
+
+for (const resume of [false, true])
+  test(`a replacement keeps its tracking when the ref holder exits during the worktree check ${resume ? 'on resume' : 'after deletion'}`, async (t) => {
+    const { checkout, progress } = await deletedSibling();
+    const real = gitIn(checkout, new AbortController().signal);
+    const loseHold = refHolder(t, checkout);
+    const check = operations.worktreeNames;
+
+    vi.spyOn(operations, 'worktreeNames').mockImplementationOnce(
+      async (...args) => {
+        const occupied = await check(...args);
+        await loseHold();
+        await git(checkout, 'branch', '--track', name, 'main');
+
+        return occupied;
+      },
+    );
+
+    if (resume) await reconcilePruning(real, progress, 'resume');
+    else await recordPruned(real, progress);
+
+    assert.equal(
+      await real('rev-parse', name),
+      await real('rev-parse', 'main'),
+    );
+
+    assert.equal(
+      await real('rev-parse', '--symbolic-full-name', name + '@{upstream}'),
+      'refs/heads/main',
+    );
+
+    assert.deepEqual(progress.failures, [
+      'branch feat/old was recreated, so config cleanup skipped it',
+    ]);
+
+    assert.deepEqual(progress.pruned, [name]);
+    assert.equal(progress.pruning, undefined);
+  });
+
+test('a config removal already running when the ref hold is lost finishes and is not reported as left', async (t) => {
+  const { root, checkout, progress } = await deletedSibling();
+  const real = gitIn(checkout);
+  const loseHold = refHolder(t, checkout);
+  const marker = join(root, 'writing');
+  const resume = join(root, 'resume');
+  await writeFile(marker, '');
+
+  await withGit(
+    root,
+    ['--remove-section'],
+    `
+writeFileSync(${JSON.stringify(marker)}, 'ready');
+while (!existsSync(${JSON.stringify(resume)}))
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+`,
+    async () => {
+      const removal = recordPruned(real, progress);
+
+      try {
+        await written(
+          marker,
+          async () => (await readFile(marker, 'utf8')) === 'ready',
+          t.signal,
+        );
+
+        await loseHold();
+      } finally {
+        await writeFile(resume, '');
+        await removal;
+      }
+    },
+  );
+
+  await assert.rejects(real('config', `branch.${name}.merge`), { code: 1 });
+  await real('config', 'witch.probe', 'written');
+  assert.deepEqual(progress.configured, []);
+  assert.equal(progress.failures!.length, 1);
+
+  assert.match(
+    progress.failures![0]!,
+    /^could not confirm release of the ref lock for feat\/old/,
+  );
+
+  assert.deepEqual(progress.pruned, [name]);
+  assert.equal(progress.pruning, undefined);
+});
+
+test('a config writer stopped by cancellation releases config.lock', async (t) => {
+  const { root, checkout, progress } = await deletedSibling();
+  const controller = new AbortController();
+  const marker = join(root, 'writing');
+  await writeFile(marker, '');
+
+  // like Git, the writer removes its lock on SIGTERM
+  await withGit(
+    root,
+    ['--remove-section'],
+    `
+const lock = ${JSON.stringify(join(checkout, '.git/config.lock'))};
+writeFileSync(lock, '', { flag: 'wx' });
+process.once('SIGTERM', () => {
+  require('node:fs').rmSync(lock);
+  process.exit(143);
+});
+writeFileSync(${JSON.stringify(marker)}, 'ready');
+setInterval(() => {}, 1000);
+return;
+`,
+    async () => {
+      const removal = recordPruned(
+        gitIn(checkout, controller.signal),
+        progress,
+      );
+
+      try {
+        await written(
+          marker,
+          async () => (await readFile(marker, 'utf8')) === 'ready',
+          t.signal,
+        );
+      } finally {
+        controller.abort();
+
+        await assert.rejects(
+          removal,
+          (error: unknown) => error === controller.signal.reason,
+        );
+      }
+    },
+  );
+
+  assert.ok(progress.pruning);
+  await reconcilePruning(gitIn(checkout), progress, 'resume');
+
+  await assert.rejects(git(checkout, 'config', `branch.${name}.merge`), {
+    code: 1,
+  });
+
+  assert.deepEqual(progress.failures, []);
+  assert.deepEqual(progress.configured, []);
+  assert.deepEqual(progress.pruned, [name]);
+});
 
 for (const resume of [false, true])
   test(`a sibling recreated after the config read keeps its new tracking ${resume ? 'on resume' : 'after deletion'}`, async () => {
@@ -418,22 +607,18 @@ for (const { cancel, reftable } of [
     const create = () => git(checkout, 'branch', '--track', name, 'feat/x');
     let blocked = false;
 
-    const probing = Object.assign(async (...args: string[]) => {
-      if (args[1] === '--remove-section') {
-        if (cancel) controller.abort();
+    beforeConfigRemoval(async () => {
+      if (cancel) controller.abort();
 
-        await assert.rejects(
-          create(),
-          reftable ? /cannot lock references/ : /cannot lock ref/,
-        );
+      await assert.rejects(
+        create(),
+        reftable ? /cannot lock references/ : /cannot lock ref/,
+      );
 
-        blocked = true;
-      }
+      blocked = true;
+    });
 
-      return real(...args);
-    }, real);
-
-    const removal = recordPruned(probing, progress);
+    const removal = recordPruned(real, progress);
 
     if (cancel) {
       await assert.rejects(
@@ -510,14 +695,12 @@ test('a hold recreates a shared ref directory with group write access', async ()
   const real = gitIn(checkout);
   let mode: number | undefined;
 
-  const probing = Object.assign(async (...args: string[]) => {
-    if (args[1] === '--remove-section') mode = (await stat(directory)).mode;
-
-    return real(...args);
-  }, real);
+  beforeConfigRemoval(async () => {
+    mode = (await stat(directory)).mode;
+  });
 
   await withGit(root, ['update-ref'], 'process.umask(0o022);', () =>
-    recordPruned(probing, progress),
+    recordPruned(real, progress),
   );
 
   assert.ok(mode && mode & 0o020);
@@ -568,16 +751,12 @@ test('a folded packed conflict still locks the missing branch during removal', a
 
   let blocked = false;
 
-  const probing = Object.assign(async (...args: string[]) => {
-    if (args[1] === '--remove-section') {
-      await assert.rejects(create(), /refs\/heads\/feat\/OLD\.lock/);
-      blocked = true;
-    }
+  beforeConfigRemoval(async () => {
+    await assert.rejects(create(), /refs\/heads\/feat\/OLD\.lock/);
+    blocked = true;
+  });
 
-    return real(...args);
-  }, real);
-
-  await recordPruned(probing, progress);
+  await recordPruned(real, progress);
   assert.ok(blocked);
   await assert.rejects(real('config', `branch.${parent}.merge`), { code: 1 });
   assert.equal(await real('rev-parse', child), await real('rev-parse', 'main'));

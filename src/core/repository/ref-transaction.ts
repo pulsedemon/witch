@@ -9,7 +9,7 @@ export async function transactRefs(
   approve: () => Promise<boolean>,
   mode?:
     | { message?: string; args?: string[]; timeout?: number }
-    | { directory: string },
+    | { directory: string; work: AbortController },
 ): Promise<boolean> {
   const holding = mode && 'directory' in mode;
   const options = holding ? undefined : mode;
@@ -48,6 +48,11 @@ export async function transactRefs(
       signal: git.signal,
     },
     async (stdin, stdout) => {
+      if (holding)
+        stdout.once('close', () =>
+          mode.work.abort(new Error('Git stopped holding the branch ref')),
+        );
+
       const lines = createInterface({ input: stdout });
       let action: 'commit' | 'abort' | undefined;
 
@@ -74,18 +79,20 @@ export async function transactRefs(
   return approved;
 }
 
-/** keep the lock until the cancellable work settles, even when the caller stops or the prepare deadline passes. */
+/** a caller stop cancels the work before releasing the lock. a lost lock must also stop the work. */
 export async function holdRef(
   git: Git,
   directory: string,
   command: string,
-  work: () => Promise<void>,
+  work: (signal: AbortSignal) => Promise<void>,
 ) {
   const stop = new AbortController();
+  const active = new AbortController();
   let working = false;
 
   const cancel = () => {
-    if (!working) stop.abort(git.signal?.reason);
+    if (working) active.abort(git.signal?.reason);
+    else stop.abort(git.signal?.reason);
   };
 
   const deadline = () =>
@@ -107,7 +114,8 @@ export async function holdRef(
         clearTimeout(timer);
 
         try {
-          await (pending = work());
+          active.signal.throwIfAborted();
+          await (pending = work(active.signal));
         } finally {
           working = false;
 
@@ -117,12 +125,13 @@ export async function holdRef(
 
         return false;
       },
-      { directory },
+      { directory, work: active },
     );
 
     git.signal?.throwIfAborted();
   } finally {
     git.signal?.removeEventListener('abort', cancel);
+    active.abort();
     stop.abort();
 
     try {
