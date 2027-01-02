@@ -71,7 +71,7 @@ import { failing, list, removeLeftovers } from './merged-leftovers.js';
 import {
   keepUnpublished,
   publishRegisteredUpstream,
-  rememberUpstream,
+  registeredUpstreamProblem,
   suppressObservedUpstream,
 } from './merged-upstream.js';
 import { pruneMerged, reconcilePruning } from './merged-pruning.js';
@@ -79,7 +79,7 @@ import type { PlanRemoval } from './merged-plans.js';
 import { arrived, atSwitch, resumable, resumeCheck } from './merged-switch.js';
 import type { Conversation } from '../state.js';
 import { fetchPinnedBase } from './pinned-fetch.js';
-import { readRegisteredHead, type RegisteredHead } from './registered-head.js';
+import type { RegisteredHead } from './registered-head.js';
 import { gitHubRepository, type PullRequest } from './pull-requests.js';
 
 export interface MergeCleanup {
@@ -379,28 +379,15 @@ export async function cleanUpMerge(
         progress,
       );
 
-    let keepReason = progress.upstreamChanged
-      ? 'its upstream changed'
-      : undefined;
-
-    if (!resumable(progress) && !progress.deleted && !progress.tracked) {
-      const { branch, commit } = pullRequest;
-
-      const binding = await readRegisteredHead(
-        git,
-        branch,
-        commit,
-        pullRequest,
-        progress.openedAt === undefined ? 'fresh' : 'registered',
-      ).catch(stopped);
-
-      if (binding === false) keepReason = 'its branch or remote changed';
-      else if (binding) rememberUpstream(progress, branch, binding);
-    }
+    const keepReason = await registeredUpstreamProblem(
+      git,
+      pullRequest,
+      progress,
+    ).catch(stopped);
 
     if (keepReason && !progress.deleted) {
       if (await branchExists(git, pullRequest.branch).catch(stopped))
-        return keepBranch(pullRequest, keepReason);
+        return keepBranch(pullRequest, keepReason, progress);
 
       progress.deleted = [];
     }
@@ -1323,6 +1310,8 @@ async function cleanLeft(
 
           if (reason) return keepBranch(pullRequest, reason);
         } catch (error) {
+          if (error instanceof RetryHeadLookup) throw error;
+
           if (error !== signal?.reason)
             throw new Error(
               `#${number} merged: ${place()}, but ${branch} wasn't deleted: ${errorMessage(error)}`,

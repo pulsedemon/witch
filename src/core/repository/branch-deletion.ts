@@ -34,6 +34,8 @@ import { branchTarget, headGit } from './branch-refs.js';
 import type { PullRequest } from './pull-requests.js';
 import { readRegisteredHead } from './registered-head.js';
 import type { RegisteredHead } from './registered-head.js';
+import { observationsBusy, upstreamUnseen } from './upstream-observation.js';
+import { RetryHeadLookup } from './head-retention.js';
 import { holdRef, transactRefs } from './ref-transaction.js';
 import { streamCommand } from './command.js';
 import { gitEnv } from './repository.js';
@@ -744,8 +746,10 @@ export async function deleteDirectBranch(
     approve,
     config,
     request,
+    observations = [],
   }: {
     request?: PullRequest;
+    observations?: string[];
     upstream?: string;
     tip?: string;
     base?: { head: string; branch: string; detached?: boolean };
@@ -862,6 +866,14 @@ export async function deleteDirectBranch(
 
     if (registered === false) return 'its branch or remote changed';
 
+    const markers = [
+      ...new Set([...observations, ...(registered?.observations ?? [])]),
+    ];
+
+    const observed = `an upstream was observed on ${branch}`;
+
+    if (!markers.every(upstreamUnseen)) return observed;
+
     if (
       upstream &&
       ((await read('for-each-ref', '--format=%(upstream)', ref)) !== upstream ||
@@ -920,13 +932,35 @@ export async function deleteDirectBranch(
 
     if (!(await reflog.unchanged())) return changedLog;
 
+    let busy: boolean;
+
+    try {
+      busy = await observationsBusy(markers);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+
+      if (
+        code &&
+        ['EMFILE', 'ENFILE', 'EAGAIN', 'ENOMEM', 'ENOSPC', 'EDQUOT'].includes(
+          code,
+        )
+      )
+        return new RetryHeadLookup(`upstream observation unavailable: ${code}`);
+
+      throw error;
+    }
+
     // last, so a worktree that takes the branch during the reflog reads still keeps it
     await checkWorktrees();
+
+    if (!markers.every(upstreamUnseen)) return observed;
+
+    if (busy) return new RetryHeadLookup('upstream observation is pending');
 
     return registered;
   };
 
-  let kept: string | undefined;
+  let kept: string | RetryHeadLookup | undefined;
 
   try {
     await transactRefs(
@@ -935,7 +969,7 @@ export async function deleteDirectBranch(
       async () => {
         const result = await check();
 
-        if (typeof result === 'string') {
+        if (typeof result === 'string' || result instanceof RetryHeadLookup) {
           kept = result;
 
           return false;
@@ -956,6 +990,8 @@ export async function deleteDirectBranch(
     // a failed update-ref can return while the checks are still running
     prepared = undefined;
   }
+
+  if (kept instanceof RetryHeadLookup) throw kept;
 
   return kept;
 }

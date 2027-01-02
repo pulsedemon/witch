@@ -9,7 +9,11 @@ import { branchInOperation, worktreeNames } from './branch-operations.js';
 import { hasBranchConfig } from './branch-refs.js';
 import { fetchRemote, isFetchRefConflict } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
-import { goneUpstreams, pruneChecks } from './head-retention.js';
+import {
+  goneUpstreams,
+  pruneChecks,
+  RetryHeadLookup,
+} from './head-retention.js';
 import type { headRetention } from './head-retention.js';
 import { failing } from './merged-leftovers.js';
 import type { PullRequest } from './pull-requests.js';
@@ -231,7 +235,8 @@ export async function pruneMerged(
 
       if (kept) throw new Error(kept);
     } catch (error) {
-      if (error === signal?.reason) throw error;
+      if (error === signal?.reason || error instanceof RetryHeadLookup)
+        throw error;
 
       const current = await siblingPresent(git, name).catch(
         (lookup: unknown) => {
