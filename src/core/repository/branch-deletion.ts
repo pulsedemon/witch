@@ -24,6 +24,7 @@ import {
   branchHeld,
   checkObjectId,
   commonDirectory,
+  gitIn,
   gitPath,
   sharedRepositorySetting,
   symbolicTarget,
@@ -193,7 +194,7 @@ export async function blockingBranch(
 export async function holdMissingBranch(
   git: Git,
   name: string,
-  work: (common: string) => Promise<void>,
+  work: (common: string, held: Git) => Promise<void>,
   cleanupFailed: (directory: string, error: unknown) => void,
 ) {
   await git('check-ref-format', `refs/heads/${name}`);
@@ -235,7 +236,7 @@ export async function holdMissingBranch(
     if (refs === 'reftable')
       await symlink(join(common, 'reftable'), join(directory, 'reftable'));
 
-    await holdBranchName(git, directory, name, () => work(common));
+    await holdBranchName(git, directory, name, (held) => work(common, held));
   } finally {
     await rm(directory, { recursive: true, force: true }).catch(
       (error: unknown) => cleanupFailed(directory, error),
@@ -247,15 +248,18 @@ async function holdBranchName(
   git: Git,
   directory: string,
   name: string,
-  work: () => Promise<void>,
+  work: (held: Git) => Promise<void>,
 ) {
+  const held = (signal: AbortSignal) =>
+    gitIn(git.cwd, signal, undefined, git.env);
+
   let started = false;
 
   try {
-    await holdRef(git, directory, `verify refs/heads/${name}`, () => {
+    await holdRef(git, directory, `verify refs/heads/${name}`, (signal) => {
       started = true;
 
-      return work();
+      return work(held(signal));
     });
   } catch (error) {
     git.signal?.throwIfAborted();
@@ -268,11 +272,18 @@ async function holdBranchName(
     if (!blocker) throw error;
 
     // preparing a no-deref delete locks even a dangling symref across Git versions. the hold always aborts.
-    await holdRef(git, directory, `delete refs/heads/${blocker}`, async () => {
-      if (!(await siblingPresent(git, blocker))) throw error;
+    await holdRef(
+      git,
+      directory,
+      `delete refs/heads/${blocker}`,
+      async (signal) => {
+        const read = held(signal);
 
-      await work();
-    });
+        if (!(await siblingPresent(read, blocker))) throw error;
+
+        await work(read);
+      },
+    );
   }
 }
 
