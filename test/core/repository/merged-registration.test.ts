@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
-import { chmod, readFile, rm, symlink } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
+import * as checkoutGit from '../../../src/core/repository/checkout-git.js';
 import * as commands from '../../../src/core/repository/command.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
+import * as proofs from '../../../src/core/repository/registered-head.js';
+import {
+  parseStatus,
+  RepositoryWatch,
+  statusArgs,
+} from '../../../src/core/repository/repository.js';
 import {
   intentPath,
   lockUpstreamObservation,
@@ -16,19 +23,24 @@ import * as observationModule from '../../../src/core/repository/upstream-observ
 import { quote } from '../../../src/shell.js';
 import { git, identity } from '../../fixtures/git.js';
 import {
-  answeringHead,
   answeringOpenPulls,
-  baseTrackingMerge,
   branches,
   idle,
   merge,
-  pullRequest,
   withGh,
   withGit,
   write,
 } from '../../fixtures/merged.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
-import { repositoryRead } from '../../fixtures/repository.js';
+import {
+  attempt,
+  deferAfterWrite,
+  opened,
+  registered,
+  request,
+  type Registered,
+} from '../../fixtures/merged-registration.js';
+import { repositoryRead, view } from '../../fixtures/repository.js';
 import { exists, within } from '../../fixtures/within.js';
 
 configureGitEnvironment();
@@ -40,70 +52,10 @@ const gitAt = (checkout: string, date: string, ...args: string[]) =>
     env: { ...process.env, GIT_COMMITTER_DATE: date },
   });
 
-/** record registration in the next reflog second even if Git and the fixture run within one second. */
-const opened = (): MergeCleanup => ({ openedAt: Date.now() + 1000 });
-
-const request = (tip: string, number = 7) => ({
-  ...pullRequest(tip),
-  number,
-  url: 'https://github.test/o/r/pull/' + number,
-  nodeId: 'PR_' + number,
-});
-
-/** a merged feat/x checked out with no upstream settings and a plan for it. */
-async function registered(mode?: 'untracked base' | 'retained head') {
-  const retained = mode === 'retained head';
-  const state = await baseTrackingMerge();
-  const { checkout, other, origin } = state;
-  await git(checkout, 'branch', '--unset-upstream');
-
-  if (mode === 'untracked base')
-    await git(checkout, 'branch', '--unset-upstream', 'main');
-
-  await merge(other, 'feat/x', retained);
-  const plan = join(checkout, 'docs/superpowers/plans/x.md');
-  await write(plan, 'git switch -c feat/x\n');
-
-  const gh = retained
-    ? answeringOpenPulls(origin, { 'feat/x': 'echo 0' })
-    : answeringHead(origin);
-
-  return { ...state, plan, gh };
-}
-
-type Registered = Awaited<ReturnType<typeof registered>>;
-
-const attempt = (
-  { root, checkout, tip, gh }: Registered,
-  progress: MergeCleanup,
-  signal?: AbortSignal,
-) =>
-  withGh(root, gh, () =>
-    cleanUpMerge(checkout, request(tip), idle, { progress, signal }),
-  );
-
 const settings = (checkout: string) =>
   git(checkout, 'config', '--get-regexp', '^branch\\.feat/x\\.');
 
-async function deferAfterWrite({ root, checkout, tip, gh }: Registered) {
-  const progress = opened();
-  const busy = async () => progress.upstreamWritten?.state === 'published';
-
-  const result = await withGh(root, gh, () =>
-    cleanUpMerge(checkout, request(tip), busy, { progress }),
-  );
-
-  assert.equal(result, 'retry');
-
-  assert.equal(
-    await git(checkout, 'config', 'branch.feat/x.merge'),
-    'refs/heads/feat/x',
-  );
-
-  assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
-}
-
-async function cleanSibling(
+async function mergeSibling(
   { root, checkout, other, origin }: Registered,
   number: number,
 ) {
@@ -119,12 +71,24 @@ async function cleanSibling(
     `number=${number}`,
   );
 
-  const result = await withGh(root, gh, () =>
-    cleanUpMerge(checkout, { ...request(tip, number), branch }, idle),
-  );
+  const progress: MergeCleanup = {};
 
+  return {
+    branch,
+    run: () =>
+      withGh(root, gh, () =>
+        cleanUpMerge(checkout, { ...request(tip, number), branch }, idle, {
+          progress,
+        }),
+      ),
+  };
+}
+
+async function cleanSibling(state: Registered, number: number) {
+  const { branch, run } = await mergeSibling(state, number);
+  const result = await run();
   assert.ok(typeof result === 'object' && result.cleaned);
-  assert.ok(!(await branches(checkout)).includes(branch));
+  assert.ok(!(await branches(state.checkout)).includes(branch));
 
   return result.text;
 }
@@ -1237,37 +1201,278 @@ test('a pending observation the worker cannot look up declines the write', async
   await assert.rejects(settings(checkout), { code: 1 });
 });
 
-test('an observer that cannot write its marker holds the existing lock until it can', async (t) => {
-  if (process.getuid?.() === 0) t.skip('root writes a read-only directory');
-
+test('a delayed confirmation of earlier tracking vetoes resumed, fresh and sibling deletion', async () => {
   const state = await registered();
-  const { checkout, tip } = state;
-  const progress = opened();
-  const marker = observation(state);
-  const common = join(checkout, '.git');
-  // another Witch in the same checkout, which saw the upstream beside the open pr
+  const { checkout, tip, plan } = state;
   const peer = new UpstreamObservations(checkout, commands.runCommand);
   const open = { ...request(tip), state: 'OPEN' as const };
-  const status = repositoryRead({ commit: tip });
-  await (await lockUpstreamObservation(marker))!.close();
-  await peer.sample({ ...status, upstream: 'origin/feat/x' }, 1, open);
-  await chmod(common, 0o555);
+  const status = async () => parseStatus(await git(checkout, ...statusArgs));
+  await git(checkout, 'branch', '--set-upstream-to=origin/feat/x');
+  await peer.sample(await status(), 1, open);
+  await git(checkout, 'branch', '--unset-upstream');
+  await peer.sample(await status(), 2, open);
+  const progress = await deferAfterWrite(state);
+  const proof = await proofs.restoredUpstream(checkoutGit.gitIn(checkout));
+  const restored = await status();
+  assert.equal(proof?.upstream, 'origin/feat/x');
+  await peer.sample(restored, 3, open, proof);
+  await peer.record(request(tip), 3, restored);
+  assert.deepEqual(await peer.finish(), []);
+  assert.ok(await exists(observation(state)));
+  await keepsBranch(state, await attempt(state, progress));
+  await keepsBranch(state, await attempt(state, {}));
+  const before = await settings(checkout);
 
-  try {
-    await peer.record(open, 1, status);
-  } finally {
-    await chmod(common, 0o755);
-  }
-
-  assert.ok(upstreamUnseen(marker));
-  assert.equal(await attempt(state, progress), undefined);
-
-  assert.equal(
-    progress.deferred,
-    'upstream observation is pending or unavailable',
+  assert.match(
+    await cleanSibling(state, 8),
+    /feat\/x stayed: an upstream was observed/,
   );
 
-  assert.deepEqual(await peer.finish(), []);
-  await keepsBranch(state, await attempt(state, progress));
-  await assert.rejects(settings(checkout), { code: 1 });
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.equal(await settings(checkout), before);
+  assert.equal(await readFile(plan, 'utf8'), 'git switch -c feat/x\n');
 });
+
+test.for([
+  'cached',
+  'new',
+  'HEAD child',
+  'manual re-track',
+  'failed first',
+  'failed cached',
+])('a watch distinguishes restored tracking with %s', async (mode, t) => {
+  const manual = mode === 'manual re-track';
+  const state = await registered(manual ? 'retained head' : undefined);
+  const { checkout, tip, plan } = state;
+  const { number, url, nodeId: id, base: baseRefName } = request(tip);
+  const fresh = mode === 'new' || mode === 'failed first';
+  const published = fresh ? await deferAfterWrite(state) : undefined;
+  const fields = { id, number, url, baseRefName, headRefOid: tip };
+  let answer = 'OPEN';
+  const proof = vi.spyOn(proofs, 'restoredUpstream');
+  t.onTestFinished(() => proof.mockRestore());
+
+  if (mode.startsWith('failed'))
+    proof.mockRejectedValue(new Error('proof changed'));
+
+  const watch = new RepositoryWatch(
+    checkout,
+    async (command, args, options) =>
+      command === 'gh'
+        ? { stdout: view({ ...fields, state: answer }) }
+        : commands.runCommand(command, args, options),
+    undefined,
+    { interval: 60_000 },
+  );
+
+  t.onTestFinished(() => watch.close());
+  await watch.readPullRequest();
+  assert.equal(watch.snapshot?.pullRequest?.state, 'OPEN');
+  assert.equal(watch.snapshot?.upstream, fresh ? 'origin/feat/x' : undefined);
+  assert.ok(upstreamUnseen(observation(state)));
+  const progress = published ?? (await deferAfterWrite(state));
+
+  if (manual) {
+    await git(checkout, 'branch', '--unset-upstream');
+    await watch.readPullRequest();
+    assert.equal(watch.snapshot?.upstream, undefined);
+    await git(checkout, 'branch', '--set-upstream-to=origin/feat/x');
+  }
+
+  if (mode === 'HEAD child') {
+    await git(checkout, 'update-ref', '-d', 'refs/remotes/origin/feat/x');
+    await git(checkout, 'update-ref', 'refs/remotes/origin/feat/x/HEAD', tip);
+  }
+
+  answer = 'MERGED';
+  await watch.readPullRequest();
+  assert.equal(watch.snapshot?.pullRequest?.state, 'MERGED');
+  assert.equal(watch.snapshot?.upstream, 'origin/feat/x');
+  watch.close();
+  assert.deepEqual(await watch.finishUpstreamObservations(), []);
+  assert.equal(upstreamUnseen(observation(state)), !manual);
+  const result = await attempt(state, progress);
+
+  if (manual) await keepsBranch(state, result);
+  else {
+    assert.ok(typeof result === 'object' && result.cleaned);
+    assert.deepEqual(await branches(checkout), ['main']);
+    assert.equal(await exists(plan), false);
+  }
+});
+
+test('an unavailable directory probe defers publication until retry', async (t) => {
+  const state = await registered();
+  const progress = opened();
+
+  const probe = vi
+    .spyOn(observationModule, 'unrecordedObservation')
+    .mockRejectedValueOnce(new Error('EMFILE'));
+
+  t.onTestFinished(() => probe.mockRestore());
+  assert.equal(await attempt(state, progress), undefined);
+  await assert.rejects(settings(state.checkout), { code: 1 });
+  const result = await attempt(state, progress);
+  assert.ok(typeof result === 'object' && result.cleaned);
+});
+
+test('a legacy intent arriving during the last prepared worktree scan aborts deletion', async (t) => {
+  const state = await registered();
+  const { checkout, tip, plan } = state;
+  const progress = await deferAfterWrite(state);
+  const intent = intentPath(observation(state));
+  const scan = checkoutGit.branchHeld;
+  const probe = vi.spyOn(observationModule, 'observationsBusy');
+
+  const held = vi
+    .spyOn(checkoutGit, 'branchHeld')
+    .mockImplementation(async (git, branch) => {
+      const result = await scan(git, branch);
+
+      if (branch === 'feat/x' && probe.mock.calls.length) {
+        held.mockRestore();
+        await mkdir(intent);
+      }
+
+      return result;
+    });
+
+  t.onTestFinished(() => {
+    held.mockRestore();
+    probe.mockRestore();
+  });
+
+  const result = await attempt(state, progress);
+  assert.ok(typeof result === 'object' && !result.cleaned);
+  assert.match(result.text, /an upstream was observed/);
+  assert.ok(await exists(intent));
+  assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+  assert.equal(await readFile(plan, 'utf8'), 'git switch -c feat/x\n');
+});
+
+test.for(['off branch', 'sibling'])(
+  'a busy observation lock defers %s deletion until release',
+  async (kind) => {
+    const state = await registered();
+    const { checkout, tip } = state;
+    const progress = await deferAfterWrite(state);
+    await git(checkout, 'switch', 'main');
+
+    const run =
+      kind === 'sibling'
+        ? (await mergeSibling(state, 8)).run
+        : () => attempt(state, progress);
+
+    const lock = await lockUpstreamObservation(observation(state));
+    assert.ok(lock);
+
+    try {
+      assert.equal(await run(), 'retry');
+      assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+    } finally {
+      await lock.close();
+    }
+
+    const result = await run();
+    assert.ok(typeof result === 'object' && result.cleaned);
+    assert.deepEqual(await branches(checkout), ['main']);
+    await assert.rejects(settings(checkout), { code: 1 });
+  },
+);
+
+test.for(['off branch', 'sibling'])(
+  'a temporary failure probing the observation lock retries %s deletion',
+  async (kind, t) => {
+    const state = await registered();
+    const { checkout, tip, plan } = state;
+    const progress = await deferAfterWrite(state);
+    await git(checkout, 'switch', 'main');
+
+    const run =
+      kind === 'sibling'
+        ? (await mergeSibling(state, 8)).run
+        : () => attempt(state, progress);
+
+    const marker = observation(state);
+    const probe = observationModule.observationsBusy;
+
+    const failed = vi
+      .spyOn(observationModule, 'observationsBusy')
+      .mockImplementation(async (markers) => {
+        if (!markers.includes(marker)) return probe(markers);
+
+        failed.mockRestore();
+
+        throw Object.assign(new Error('too many open files'), {
+          code: 'EMFILE',
+        });
+      });
+
+    t.onTestFinished(() => failed.mockRestore());
+    assert.equal(await run(), 'retry');
+    assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+    assert.equal(await readFile(plan, 'utf8'), 'git switch -c feat/x\n');
+    const result = await run();
+    assert.ok(typeof result === 'object' && result.cleaned);
+    assert.deepEqual(await branches(checkout), ['main']);
+    await assert.rejects(settings(checkout), { code: 1 });
+  },
+);
+
+test.for(['existing lock', 'no lock file', 'after publication'])(
+  'a failed observation write prevents cleanup with %s',
+  async (kind, t) => {
+    if (process.getuid?.() === 0) t.skip('root writes a read-only directory');
+
+    const state = await registered();
+    const { checkout, tip, plan } = state;
+    const marker = observation(state);
+    const common = join(checkout, '.git');
+    // another Witch in the same checkout, which saw the upstream beside the open pr
+    const peer = new UpstreamObservations(checkout, commands.runCommand);
+    const open = { ...request(tip), state: 'OPEN' as const };
+    const status = repositoryRead({ commit: tip });
+
+    if (kind === 'existing lock')
+      await (await lockUpstreamObservation(marker))!.close();
+
+    await peer.sample({ ...status, upstream: 'origin/feat/x' }, 1, open);
+    const published = kind === 'after publication';
+    const progress = published ? await deferAfterWrite(state) : opened();
+    assert.equal(await exists(marker + '.lock'), kind !== 'no lock file');
+    await chmod(common, 0o555);
+
+    try {
+      await peer.record(open, 1, status);
+    } finally {
+      await chmod(common, 0o755);
+    }
+
+    assert.ok(upstreamUnseen(marker));
+
+    if (published) {
+      assert.equal(await attempt(state, progress), 'retry');
+      assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+      assert.equal(await readFile(plan, 'utf8'), 'git switch -c feat/x\n');
+      assert.deepEqual(await peer.finish(), []);
+      const result = await attempt(state, progress);
+      assert.ok(typeof result === 'object' && !result.cleaned);
+      assert.match(result.text, /an upstream was observed/);
+      assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+      assert.equal(await readFile(plan, 'utf8'), 'git switch -c feat/x\n');
+
+      return;
+    }
+
+    assert.equal(await attempt(state, progress), undefined);
+
+    assert.equal(
+      progress.deferred,
+      'upstream observation is pending or unavailable',
+    );
+
+    assert.deepEqual(await peer.finish(), []);
+    await keepsBranch(state, await attempt(state, progress));
+    await assert.rejects(settings(checkout), { code: 1 });
+  },
+);
