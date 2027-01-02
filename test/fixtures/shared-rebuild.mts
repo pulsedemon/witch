@@ -1,6 +1,11 @@
 import { refreshInstall } from '../../src/core/repository/install-refresh.js';
 
-const [install, mode] = process.argv.slice(2) as [string, string];
+const [install, mode, mergeCommit] = process.argv.slice(2) as [
+  string,
+  string,
+  string,
+];
+
 const abort = new AbortController();
 const reason = new Error('rebuild cancelled');
 const release = Promise.withResolvers<void>();
@@ -41,6 +46,7 @@ try {
     },
     {
       signal: abort.signal,
+      mergeCommit,
       notice: (text) => process.send!({ kind: 'waiting', text }),
     },
   );
