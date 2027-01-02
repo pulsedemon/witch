@@ -31,7 +31,7 @@ import {
 } from './branch-operations.js';
 import { fetchBranch } from './branch-fetch.js';
 import { checkoutFiles } from './checkout-recovery.js';
-import { checkoutUpstream, trackedCommit } from './checkout-upstream.js';
+import { checkoutUpstream, fetchTracked } from './checkout-upstream.js';
 import type { BaseTracking } from './head-retention.js';
 import { holdIndex } from './lock-guard.js';
 import { runCommand } from './command.js';
@@ -227,11 +227,11 @@ export async function fastForward(
   else {
     if (!tracking) throw new Error(`${base} has no upstream to pull from`);
 
-    await fetchRemote(git);
+    const commit = await fetchTracked(git, base, tracking);
 
-    if ((await checkoutUpstream(git, base)) !== tracking) return false;
+    if (!commit) return false;
 
-    target = await trackedCommit(git, tracking);
+    target = commit;
   }
 
   const head = before.commit;
