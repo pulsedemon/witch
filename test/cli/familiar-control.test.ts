@@ -731,10 +731,12 @@ test('pending native requests leave the mailbox available and retain complete re
 
       const emitted = events.filter((e) => e.type === 'request').at(-1)!;
       assert.equal(emitted.type, 'request');
+      const id = `familiar/${run}/${request.id}`;
 
       assert.deepEqual(emitted.request, {
         ...request,
-        id: `familiar/${run}/${request.id}`,
+        id,
+        instance: id,
         replyAsPrompt: false,
         survivesTurn: true,
       });
