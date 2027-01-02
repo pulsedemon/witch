@@ -31,7 +31,11 @@ import {
 } from './branch-operations.js';
 import { fetchBranch } from './branch-fetch.js';
 import { checkoutFiles } from './checkout-recovery.js';
-import { checkoutUpstream, trackedCommit } from './checkout-upstream.js';
+import {
+  checkoutUpstream,
+  trackedCommit,
+  upstreamCommit,
+} from './checkout-upstream.js';
 import type { BaseTracking } from './head-retention.js';
 import { holdIndex } from './lock-guard.js';
 import { runCommand } from './command.js';
@@ -179,24 +183,16 @@ export const read = async (git: Git) => parseStatus(await git(...statusArgs));
 export const changed = ({ staged, modified, conflicts }: Repository) =>
   !!(staged || modified || conflicts);
 
-export const upstreamCommit = (git: Git, base: string) =>
-  unlessExit1(
-    git(
-      'rev-parse',
-      '--verify',
-      '--quiet',
-      '--end-of-options',
-      `${base}@{upstream}^{commit}`,
-    ),
-    undefined,
-  );
-
 /** an install fetches separately to recheck peer turns before moving files. both paths recheck the checkout before merging. */
 export async function fastForward(
   git: Git,
   base: string,
   progress: CheckoutProgress = {},
-  fetched?: { upstream: string; target: string },
+  fetched?: {
+    upstream: string;
+    target: string;
+    verifyUpstream(git: Git): Promise<void>;
+  },
   remote?: string | BaseTracking,
 ): Promise<boolean> {
   const tracking = fetched ? undefined : await checkoutUpstream(git, base);
@@ -206,6 +202,15 @@ export async function fastForward(
   const before = await read(git);
 
   if (!fetched && !!tracking !== !!before.upstream) return false;
+
+  const sameUpstream = async (signal = git.signal) => {
+    if (!fetched)
+      return (await checkoutUpstream(git, base, signal)) === tracking;
+
+    await fetched.verifyUpstream(gitIn(git.cwd, signal, undefined, git.env));
+
+    return true;
+  };
 
   // a base pushed by commit ID tracks nothing, so it takes the copy on the remote its caller names
   const from = before.upstream ? undefined : remote;
@@ -229,9 +234,14 @@ export async function fastForward(
 
     await fetchRemote(git);
 
-    if ((await checkoutUpstream(git, base)) !== tracking) return false;
+    if (!(await sameUpstream())) return false;
 
-    target = await trackedCommit(git, tracking);
+    const commit = await trackedCommit(git, tracking);
+
+    if (!commit)
+      throw new Error('Git found no commit at the exact fast-forward ref.');
+
+    target = commit;
   }
 
   const head = before.commit;
@@ -253,12 +263,7 @@ export async function fastForward(
   if (!(await ready())) return false;
 
   // a no-op skips the publication checks. a pending post-merge hook may retarget the completed pull.
-  if (
-    tracking &&
-    next === head &&
-    (await checkoutUpstream(git, base)) !== tracking
-  )
-    return false;
+  if (before.upstream && next === head && !(await sameUpstream())) return false;
 
   if (progress.phase === 'published') {
     if (head !== progress.target) return false;
@@ -281,7 +286,8 @@ export async function fastForward(
       next,
       progress,
       ready,
-      tracking,
+      !!before.upstream,
+      sameUpstream,
     ))
   )
     return false;
@@ -742,7 +748,8 @@ async function advanceCheckout(
   next: string,
   progress: CheckoutProgress,
   matches: () => Promise<boolean>,
-  tracking: string | undefined,
+  tracked: boolean,
+  sameUpstream: (signal: AbortSignal) => Promise<boolean>,
 ): Promise<boolean> {
   for (const commit of [head, target]) checkObjectId(commit);
 
@@ -831,11 +838,7 @@ async function advanceCheckout(
         if (moving) {
           if (!(await matches())) return false;
 
-          if (
-            tracking &&
-            (await checkoutUpstream(git, base, signal)) !== tracking
-          )
-            return false;
+          if (tracked && !(await sameUpstream(signal))) return false;
 
           await recovery!.apply(signal);
           const ready = join(directory, 'ready');
@@ -847,12 +850,9 @@ async function advanceCheckout(
           signal.throwIfAborted();
           await notify(gitIn(git.cwd, signal), 'prepared');
 
-          if (
-            tracking !== undefined &&
-            (await checkoutUpstream(git, base, signal)) !== tracking
-          )
+          if (!(await sameUpstream(signal)))
             throw new Error(
-              `${base} ${tracking ? 'changed upstream' : 'gained an upstream'} while its fast-forward was prepared`,
+              `${base} ${tracked ? 'changed upstream' : 'gained an upstream'} while its fast-forward was prepared`,
             );
         }
 

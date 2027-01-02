@@ -24,6 +24,7 @@ import {
   unlessExit1,
 } from '../../../src/core/repository/checkout-git.js';
 import type { CheckoutProgress } from '../../../src/core/repository/checkout-git.js';
+import { prefetched } from '../../fixtures/installed.js';
 import { NativeStop, stopOptions } from '../../../src/agents/shutdown.js';
 import * as commands from '../../../src/core/repository/command.js';
 import { git, identity, refFormat } from '../../fixtures/git.js';
@@ -262,7 +263,12 @@ test('a missing tracking ref cannot resolve to a shadow tag or a descendant', as
   await real('config', 'branch.main.merge', 'refs/heads/missing');
   await real('tag', 'refs/remotes/origin/missing', tip);
   await real('update-ref', 'refs/remotes/origin/missing/child', tip);
-  await assert.rejects(fastForward(real, 'main'), /did not find the exact ref/);
+
+  await assert.rejects(
+    fastForward(real, 'main'),
+    /no commit at the exact fast-forward ref/,
+  );
+
   assert.equal(await real('rev-parse', 'HEAD'), head);
 });
 
@@ -437,7 +443,7 @@ test('a ref command that exits during rollback leaves the checkout locked until 
         gitIn(checkout),
         'main',
         {},
-        { upstream: 'origin/main', target },
+        await prefetched(checkout, target),
       ),
     );
   } finally {
@@ -481,10 +487,8 @@ test('rollback restores a nested tree and a symlink and removes a new gitlink di
   const target = await git(root, 'rev-parse', 'HEAD');
   await git(root, 'switch', 'main');
   await git(root, 'branch', '--set-upstream-to=next');
-
-  const attempt = () =>
-    fastForward(gitIn(root), 'main', {}, { upstream: 'next', target });
-
+  const fetched = await prefetched(root, target, 'next');
+  const attempt = () => fastForward(gitIn(root), 'main', {}, fetched);
   const hook = join(root, '.git/hooks/reference-transaction');
   await git(root, 'config', 'core.hooksPath', join(root, '.git/hooks'));
 
@@ -549,7 +553,7 @@ test('a vanished output during rollback does not strand unrelated backups', asyn
         gitIn(checkout),
         'main',
         {},
-        { upstream: 'origin/main', target },
+        await prefetched(checkout, target),
       ),
       /reference-transaction/,
     );
@@ -633,7 +637,12 @@ test('a recursive gitlink change leaves the initialized module bound to its orig
   const link = await readFile(join(module, '.git'), 'utf8');
 
   await assert.rejects(
-    fastForward(gitIn(root), 'main', {}, { upstream: 'next', target }),
+    fastForward(
+      gitIn(root),
+      'main',
+      {},
+      await prefetched(root, target, 'next'),
+    ),
     /recursive submodule/,
   );
 
@@ -804,7 +813,7 @@ fi
     gitIn(checkout),
     'main',
     {},
-    { upstream: 'origin/main', target },
+    await prefetched(checkout, target),
   ).catch((error: unknown) => error);
 
   const phases = await readFile(join(checkout, 'phases'), 'utf8');
@@ -832,7 +841,7 @@ fi
       gitIn(checkout, controller.signal),
       'main',
       {},
-      { upstream: 'origin/main', target },
+      await prefetched(checkout, target),
     ),
     (reason) => reason === null,
   );
@@ -886,12 +895,10 @@ for (const confirmed of [true, false])
     );
 
     const progress: CheckoutProgress = {};
+    const fetched = await prefetched(checkout, target);
 
     const attempt = () =>
-      fastForward(gitIn(checkout), 'main', progress, {
-        upstream: 'origin/main',
-        target,
-      });
+      fastForward(gitIn(checkout), 'main', progress, fetched);
 
     const result = await withGit(
       root,
@@ -983,12 +990,7 @@ fi
   );
 
   await assert.rejects(
-    fastForward(
-      gitIn(checkout),
-      'main',
-      {},
-      { upstream: 'origin/main', target: next },
-    ),
+    fastForward(gitIn(checkout), 'main', {}, await prefetched(checkout, next)),
     /reference is locked/,
   );
 
@@ -1448,10 +1450,8 @@ test('an empty checkout without an index keeps its squash message and branch mer
   await writeFile(message, 'existing');
   await rename(join(checkout, '.git/index'), join(checkout, '.git/previous'));
   const target = await git(checkout, 'rev-parse', 'next');
-
-  const run = () =>
-    fastForward(gitIn(checkout), 'main', {}, { upstream: 'next', target });
-
+  const fetched = await prefetched(checkout, target, 'next');
+  const run = () => fastForward(gitIn(checkout), 'main', {}, fetched);
   assert.equal(await run(), true);
   assert.equal(await readFile(join(checkout, 'file'), 'utf8'), 'content');
   assert.equal(await git(checkout, 'status', '--short'), '');

@@ -33,6 +33,7 @@ import {
 import type { Run } from '../../../src/core/repository/repository.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { merge, merged, refreshStep, withGit } from '../../fixtures/merged.js';
+import { installed, retried, skipped } from '../../fixtures/installed.js';
 import { git } from '../../fixtures/git.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import {
@@ -48,37 +49,6 @@ import {
 } from '../../fixtures/within.js';
 
 configureGitEnvironment();
-
-async function installed() {
-  const { root, origin, other } = await merged({ 'a.txt': 'a\n' });
-  const install = join(root, 'install');
-  await git(root, 'clone', origin, install);
-  const calls: string[] = [];
-
-  const run: Run = async (_, args) => {
-    calls.push(refreshStep(args));
-
-    return { stdout: '' };
-  };
-
-  const recorded = async () => {
-    const cwd = join(install, '.git');
-    const bases = [];
-
-    for await (const name of files.glob('witch-refresh-pending.*', { cwd }))
-      bases.push((await readFile(join(cwd, name), 'utf8')).split('\n')[0]);
-
-    return bases.sort();
-  };
-
-  const rebuilt = async () =>
-    `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', 'HEAD')}, for its next start.`;
-
-  return { root, origin, other, install, calls, run, recorded, rebuilt };
-}
-
-const skipped = (install: string, base = 'main') =>
-  `Witch's checkout at ${install} isn't clean on ${base}, so it wasn't rebuilt. Witch rebuilds it once it is clean on ${base}.`;
 
 test('prepared and committed hooks see the new index and a failing post-merge hook still allows the build', async () => {
   const { install, other, run, calls, rebuilt } = await installed();
@@ -818,15 +788,6 @@ test('an interrupted retry returns nothing, posts nothing and stays recorded', a
   assert.equal(await retryDue(install), 'main');
 });
 
-const retried = (install: string, run: Run, posted: string[] = []) =>
-  retryRefresh(
-    install,
-    'main',
-    new AbortController().signal,
-    (text) => posted.push(text),
-    { run },
-  );
-
 test('a retry of a record another Witch already settled runs nothing and records nothing', async () => {
   const { install, calls, run, recorded } = await installed();
   const posted: string[] = [];
@@ -905,6 +866,7 @@ test('an untracked base stays pending without repeated fetches until it has an u
   assert.equal(await retryDue(install), undefined);
   await git(install, 'config', 'branch.main.remote', 'origin');
   await git(install, 'config', 'branch.main.merge', 'refs/heads/gone');
+  await git(install, 'tag', 'refs/remotes/origin/gone', 'HEAD');
   assert.equal(await retryDue(install), undefined, 'configured but missing');
 
   assert.match(
