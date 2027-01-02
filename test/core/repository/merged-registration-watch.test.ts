@@ -5,15 +5,25 @@ import {
 } from '../../../src/core/repository/pull-requests.js';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { chmod, readFile, rename, symlink, unlink } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'vitest';
 import { watchUpstream } from '../../../src/core/repository/branch-upstream.js';
+import { gitIn } from '../../../src/core/repository/checkout-git.js';
 import * as commands from '../../../src/core/repository/command.js';
 import { watchMerges } from '../../../src/core/repository/merge-watch.js';
-import { RepositoryWatch } from '../../../src/core/repository/repository.js';
+import { cleanUpMerge } from '../../../src/core/repository/merged.js';
+import { restoredUpstream } from '../../../src/core/repository/registered-head.js';
+import {
+  parseStatus,
+  RepositoryWatch,
+  statusArgs,
+} from '../../../src/core/repository/repository.js';
 import {
   lockUpstreamObservation,
+  observationKey,
+  observationsBusy,
+  unrecordedObservation,
   upstreamObservation,
   upstreamUnseen,
   UpstreamObservations,
@@ -27,6 +37,7 @@ import {
 import { notices, when } from '../../fixtures/coordinator.js';
 import { git, identity } from '../../fixtures/git.js';
 import {
+  answeringOpenPulls,
   branches,
   freshMerged,
   merge,
@@ -34,8 +45,16 @@ import {
   withGit,
   write,
 } from '../../fixtures/merged.js';
+import {
+  attempt,
+  deferAfterWrite,
+  opened,
+  registered,
+  request as mergedRequest,
+  type Registered,
+} from '../../fixtures/merged-registration.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
-import { view } from '../../fixtures/repository.js';
+import { repositoryRead, view } from '../../fixtures/repository.js';
 import { exists } from '../../fixtures/within.js';
 
 configureGitEnvironment();
@@ -135,9 +154,15 @@ test.for([
   { label: 'a merge before the unset', removed: false, replacement: false },
   { label: 'a merge after the unset', removed: true, replacement: false },
   { label: 'a replacement after the unset', removed: true, replacement: true },
+  {
+    label: 'a replacement at a new tip after the unset',
+    removed: true,
+    replacement: true,
+    advanced: true,
+  },
 ])(
   'confirms tracking for $label only with the sampled PR identity',
-  async ({ removed, replacement }) => {
+  async ({ removed, replacement, advanced }) => {
     const { checkout } = await freshMerged();
 
     const common = await git(
@@ -152,32 +177,31 @@ test.for([
       'original',
     );
 
-    const status = {
+    const status = repositoryRead({
       branch: request.branch,
       commit: 'local-ahead',
-      ahead: 1,
-      behind: 0,
-      staged: 0,
-      modified: 0,
-      untracked: 0,
-      conflicts: 0,
-    };
+    });
 
     const observation = new UpstreamObservations(checkout, commands.runCommand);
 
     await observation.sample(
-      { ...status, upstream: 'origin/main' },
+      { ...status, upstream: 'origin/main', ahead: 1 },
       1,
       request,
     );
 
     if (removed) await observation.sample(status, 2, request);
 
+    if (advanced) {
+      status.commit = 'next';
+      await observation.sample(status, 3);
+    }
+
     const fresh = replacement
-      ? { ...request, nodeId: 'replacement' }
+      ? { ...request, nodeId: 'replacement', commit: status.commit! }
       : { ...request, state: 'MERGED' as const };
 
-    await observation.record(fresh, 2, status);
+    await observation.record(fresh, advanced ? 3 : 2, status);
     assert.equal(existsSync(upstreamObservation(common, fresh)!), !replacement);
 
     assert.equal(
@@ -186,6 +210,429 @@ test.for([
     );
   },
 );
+
+test.for([
+  { label: 'the same clone', failures: [3], kept: true },
+  { label: 'the same clone never looked up', failures: [1, 2], kept: true },
+  {
+    label: 'the same clone after a restore at the new tip',
+    restored: true,
+    kept: true,
+  },
+  {
+    label: 'an uncertain sighting followed directly by an untracked tip',
+    uncertain: true,
+    direct: true,
+    kept: true,
+  },
+  {
+    label: 'an uncertain sighting without an initial directory',
+    uncertain: true,
+    failures: [1, 2],
+    kept: true,
+  },
+  { label: 'an uncertain sighting in another clone', uncertain: true },
+  { label: 'another clone the watched link now names' },
+  { label: 'another clone moved to the watched path', moved: true },
+])(
+  'a tip advance after the unset carries tracking only within its clone: $label',
+  async (
+    { failures = [], kept = false, moved = false, restored, uncertain, direct },
+    t,
+  ) => {
+    const { root, origin, checkout } = await freshMerged();
+    const clone = join(root, 'clone');
+    await git(root, 'clone', origin, clone);
+    const watched = join(root, 'watched');
+    await symlink(checkout, watched);
+    let read = 0;
+
+    const observation = new UpstreamObservations(watched, (...args) =>
+      failures.includes(read)
+        ? Promise.reject(new Error('lookup timed out'))
+        : commands.runCommand(...args),
+    );
+
+    const request = observedRequest(
+      'https://github.com/o/r/pull/7',
+      'original',
+    );
+
+    const merged = { ...request, state: 'MERGED' as const, commit: 'next' };
+    const status = repositoryRead({ branch: request.branch, commit: 'first' });
+    const tracked = { ...status, upstream: 'origin/main' };
+
+    const proof = restored
+      ? {
+          branch: merged.branch,
+          commit: merged.commit,
+          key: observationKey(merged),
+          upstream: `origin/${merged.branch}`,
+        }
+      : undefined;
+
+    const advanced = {
+      ...status,
+      commit: merged.commit,
+      upstream: proof?.upstream,
+    };
+
+    t.onTestFinished(() => observation.close());
+    const previous = uncertain ? 'unknown' : undefined;
+    await observation.sample(tracked, ++read, request, previous);
+
+    if (!direct) await observation.sample(status, ++read, request, previous);
+
+    if (moved) {
+      await rename(checkout, join(root, 'moved'));
+      await rename(clone, checkout);
+    } else if (!kept) {
+      await unlink(watched);
+      await symlink(clone, watched);
+    }
+
+    await observation.sample(advanced, ++read, undefined, proof);
+    await observation.sample(advanced, ++read, undefined, proof);
+    await observation.record(merged, read, advanced);
+    assert.equal(observation.observed(pullRequestIdentity(merged)!), kept);
+
+    const common = await git(
+      watched,
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-common-dir',
+    );
+
+    assert.equal(existsSync(upstreamObservation(common, merged)!), kept);
+  },
+);
+
+test.for(['same', 'replacement'])(
+  'registration waits for the directory lookup before cleaning up the %s clone',
+  async (kind, t) => {
+    const state = await registered();
+    const { root, checkout, other, tip, plan } = state;
+    const replacement = kind === 'replacement';
+    const watched = join(root, 'watched');
+    await symlink(replacement ? other : checkout, watched);
+    const pr = mergedRequest(tip);
+    const identity = pullRequestIdentity(pr)!;
+    const marker = upstreamObservation(join(checkout, '.git'), pr)!;
+    let timeout = false;
+
+    const observation = new UpstreamObservations(watched, (...args) =>
+      timeout
+        ? Promise.reject(new Error('lookup timed out'))
+        : commands.runCommand(...args),
+    );
+
+    t.onTestFinished(() => observation.close());
+    const commit = await git(checkout, 'rev-parse', tip + '^');
+    const first = repositoryRead({ branch: pr.branch, commit });
+    const advanced = repositoryRead({ ...first, commit: tip });
+
+    await observation.sample({ ...first, upstream: 'origin/main' }, 1, {
+      ...pr,
+      commit,
+      state: 'OPEN',
+    });
+
+    await observation.sample(first, 2);
+
+    if (replacement) {
+      await unlink(watched);
+      await symlink(checkout, watched);
+    }
+
+    timeout = true;
+    await observation.sample(advanced, 3);
+    await observation.record(pr, 3, advanced);
+    assert.equal(observation.observed(identity), false);
+    assert.ok(upstreamUnseen(marker));
+    const progress = opened();
+    assert.equal(await attempt(state, progress), undefined);
+    assert.match(progress.deferred ?? '', /upstream observation/);
+    assert.equal(await git(checkout, 'rev-parse', 'HEAD'), tip);
+    assert.ok(await exists(plan));
+    timeout = false;
+    await observation.sample(advanced, 4);
+    await observation.record(pr, 4, advanced);
+    assert.equal(observation.observed(identity), !replacement);
+    assert.equal(await exists(marker), !replacement);
+    const outcome = await attempt(state, progress);
+    assert.ok(typeof outcome === 'object');
+    assert.equal(outcome.cleaned, replacement);
+    assert.equal(await exists(plan), !replacement);
+  },
+);
+
+test('a pending proof holds only its clone and cannot move an admitted PR on retry', async (t) => {
+  const { root, checkout, other, tip } = await registered();
+  const watched = join(root, 'watched');
+  await symlink(checkout, watched);
+  const admitted = mergedRequest(tip);
+  const pending = mergedRequest(tip, 8);
+  const commit = await git(checkout, 'rev-parse', tip + '^');
+  const first = repositoryRead({ commit });
+  const tracked = { ...first, upstream: 'origin/main' };
+  const advanced = repositoryRead({ commit: tip });
+  let timeout = true;
+
+  const observation = new UpstreamObservations(watched, (...args) =>
+    timeout && args[1].includes('config')
+      ? Promise.reject(new Error('proof unavailable'))
+      : commands.runCommand(...args),
+  );
+
+  t.onTestFinished(() => observation.close());
+  await observation.sample(tracked, 1, { ...admitted, commit, state: 'OPEN' });
+
+  await observation.sample(
+    tracked,
+    2,
+    { ...pending, commit, state: 'OPEN' },
+    'unknown',
+  );
+
+  await observation.sample(first, 3, undefined, 'unknown');
+  await observation.sample(advanced, 4);
+  assert.ok(observation.observed(pullRequestIdentity(admitted)!));
+
+  for (const clone of [checkout, watched, other]) {
+    const marker = upstreamObservation(join(clone, '.git'), pending)!;
+    assert.equal(await unrecordedObservation(marker), clone !== other);
+    assert.equal(await observationsBusy([marker]), clone !== other);
+  }
+
+  await unlink(watched);
+  await symlink(other, watched);
+  timeout = false;
+  const fresh = { ...advanced, upstream: 'origin/main' };
+  await observation.sample(fresh, 5, { ...pending, state: 'OPEN' });
+  await observation.record(admitted, 5, fresh);
+  await observation.record(pending, 5, fresh);
+  assert.equal(observation.observed(pullRequestIdentity(admitted)!), false);
+  const common = join(other, '.git');
+  assert.ok(upstreamUnseen(upstreamObservation(common, admitted)!));
+  assert.ok(await exists(upstreamObservation(common, pending)!));
+});
+
+test.for(['restore', 'manual'])(
+  'the old-tip proof stays with its checkout when the watched link moves during a %s tracking read',
+  async (kind, t) => {
+    const state = await registered('retained head');
+    const { root, checkout, other, tip } = state;
+    const watched = join(root, 'watched');
+    await symlink(checkout, watched);
+    const restored = kind === 'restore';
+    const linked = join(root, 'linked');
+
+    if (restored) await deferAfterWrite(state);
+    else {
+      await git(checkout, 'worktree', 'add', '--detach', linked, tip);
+      await git(checkout, 'branch', '--set-upstream-to=origin/feat/x');
+    }
+
+    let moved = false;
+
+    const observation = new UpstreamObservations(watched, async (...args) => {
+      if (!moved && args[1].includes('config')) {
+        await unlink(watched);
+        await symlink(restored ? other : linked, watched);
+        moved = true;
+      } else if (restored && moved && args[1].includes('--git-common-dir')) {
+        // even a temporary switch must not supply the other clone's missing proof.
+        await unlink(watched);
+        await symlink(checkout, watched);
+      }
+
+      return commands.runCommand(...args);
+    });
+
+    t.onTestFinished(() => observation.close());
+    const pr = mergedRequest(tip, 8);
+    const status = async () => parseStatus(await git(checkout, ...statusArgs));
+    const open = { ...pr, state: 'OPEN' as const };
+    await observation.sample(await status(), 1, open, 'unknown');
+    await git(checkout, 'branch', '--unset-upstream');
+    await observation.sample(await status(), 2, undefined, 'unknown');
+    await git(checkout, 'commit', '--allow-empty', '-m', 'advance');
+    const advanced = await status();
+    const merged = { ...pr, commit: advanced.commit! };
+    const marker = upstreamObservation(join(checkout, '.git'), merged)!;
+    await observation.sample(advanced, 3);
+    assert.ok(moved);
+    await observation.record(merged, 3, advanced);
+    assert.equal(observation.observed(pullRequestIdentity(merged)!), false);
+    assert.ok(upstreamUnseen(marker));
+    assert.equal(await unrecordedObservation(marker), !restored);
+
+    if (!restored) {
+      await unlink(watched);
+      await symlink(checkout, watched);
+      await observation.sample(advanced, 4);
+      await observation.record(merged, 4, advanced);
+      assert.ok(await exists(marker));
+    }
+  },
+);
+
+async function restoreInOtherWorktree({
+  root,
+  checkout,
+  other,
+  origin,
+}: Registered) {
+  const linked = join(root, 'linked');
+  const branch = 'feat/y';
+
+  await git(
+    checkout,
+    'worktree',
+    'add',
+    '--no-track',
+    '-b',
+    branch,
+    linked,
+    'main',
+  );
+
+  await git(linked, 'commit', '--allow-empty', '-m', branch);
+  const tip = await git(linked, 'rev-parse', 'HEAD');
+  await git(linked, 'push', 'origin', branch);
+  await merge(other, branch, true);
+  const pr = { ...mergedRequest(tip, 9), branch };
+  const progress = opened();
+  const published = async () => progress.upstreamWritten?.state === 'published';
+
+  const gh = answeringOpenPulls(origin, { [branch]: 'echo 0' }).replace(
+    'number=7',
+    'number=9',
+  );
+
+  const result = await withGh(root, gh, () =>
+    cleanUpMerge(linked, pr, published, { progress }),
+  );
+
+  assert.equal(result, 'retry');
+  assert.equal(progress.upstreamWritten?.state, 'published');
+}
+
+test.for([
+  { source: 'restore', archived: false, manual: false },
+  { source: 'manual tracking after an unset', archived: false, manual: true },
+  { source: 'restore', archived: true, manual: false },
+  { source: 'manual tracking after an unset', archived: true, manual: true },
+])(
+  'a tip advance retries the original proof for $source (archived by another worktree: $archived)',
+  async ({ manual, archived }, t) => {
+    const state = await registered('retained head');
+    const { checkout, tip } = state;
+    await deferAfterWrite(state);
+    const pr = mergedRequest(tip, 8);
+    const open = { ...pr, state: 'OPEN' as const };
+    let timeout = false;
+
+    const observation = new UpstreamObservations(checkout, (...args) =>
+      timeout && args[1].includes('config')
+        ? Promise.reject(new Error('proof unavailable'))
+        : commands.runCommand(...args),
+    );
+
+    t.onTestFinished(() => observation.close());
+    const status = async () => parseStatus(await git(checkout, ...statusArgs));
+
+    if (manual) {
+      const proof = await restoredUpstream(gitIn(checkout));
+      assert.ok(proof?.key);
+      await observation.sample(await status(), 1, open, proof);
+      await git(checkout, 'branch', '--unset-upstream');
+
+      await observation.sample(
+        await status(),
+        2,
+        open,
+        await restoredUpstream(gitIn(checkout)),
+      );
+
+      await git(checkout, 'branch', '--set-upstream-to=origin/feat/x');
+    }
+
+    const tracked = await status();
+    assert.equal(tracked.upstream, 'origin/feat/x');
+    await observation.sample(tracked, 3, open, 'unknown');
+    await git(checkout, 'branch', '--unset-upstream');
+    await observation.sample(await status(), 4, open, 'unknown');
+    await git(checkout, 'commit', '--allow-empty', '-m', 'advance');
+    const advanced = await status();
+    const merged = { ...pr, commit: advanced.commit! };
+    const marker = upstreamObservation(join(checkout, '.git'), merged)!;
+    timeout = true;
+    await observation.sample(advanced, 5, undefined, 'unknown');
+    await observation.record(merged, 5, advanced);
+    assert.ok(upstreamUnseen(marker));
+    assert.ok(await unrecordedObservation(marker));
+
+    if (archived) await restoreInOtherWorktree(state);
+
+    timeout = false;
+
+    await observation.sample(
+      advanced,
+      6,
+      undefined,
+      await restoredUpstream(gitIn(checkout)),
+    );
+
+    await observation.record(merged, 6, advanced);
+    assert.equal(await unrecordedObservation(marker), false);
+    assert.equal(observation.observed(pullRequestIdentity(merged)!), manual);
+    assert.equal(await exists(marker), manual);
+  },
+);
+
+test('two clones each get a marker for one PR, and a failed write in the first stays its own', async () => {
+  const { root, origin, checkout } = await freshMerged();
+  const clone = join(root, 'clone');
+  await git(root, 'clone', origin, clone);
+  const watched = join(root, 'watched');
+  await symlink(checkout, watched);
+  const request = observedRequest('https://github.com/o/r/pull/7', 'original');
+
+  const [first, second] = [checkout, clone].map((path) =>
+    upstreamObservation(join(path, '.git'), request)!,
+  );
+
+  const observation = new UpstreamObservations(watched, commands.runCommand);
+
+  const status = repositoryRead({
+    branch: request.branch,
+    commit: 'first',
+    upstream: 'origin/main',
+  });
+
+  const readOnly = join(checkout, '.git');
+  await chmod(readOnly, 0o500);
+
+  try {
+    await observation.sample(status, 1, request);
+    await observation.record(request, 1, status);
+    assert.match(observation.failure(request) ?? '', /EACCES/);
+    await unlink(watched);
+    await symlink(clone, watched);
+    const other = { ...status, commit: 'second' };
+    await observation.sample(other, 2, request);
+    await observation.record(request, 2, other);
+    assert.equal(existsSync(first!), false);
+    assert.equal(existsSync(second!), true);
+    assert.equal(observation.failure(request), undefined);
+  } finally {
+    await chmod(readOnly, 0o700);
+  }
+
+  assert.deepEqual(await observation.finish(), []);
+  assert.equal(existsSync(first!), true);
+});
 
 test('registering the same PR identity through a second URL preserves the first timestamp', () => {
   const work = new PullRequestWork(
@@ -320,6 +767,12 @@ test.for([
     trackedAfter: true,
   },
   {
+    outcome: 'keeps the branch when its tip advances after tracking is removed',
+    linked: false,
+    openedPr: true,
+    advanced: true,
+  },
+  {
     outcome: 'keeps the branch when a restart lost the registration',
     linked: false,
     openedPr: true,
@@ -360,6 +813,7 @@ test.for([
       openedPr,
       trackedBefore,
       trackedAfter,
+      advanced,
       restart,
       observer,
       duringWrite,
@@ -397,9 +851,15 @@ test.for([
 
     if (linked) await git(checkout, 'branch', '--unset-upstream', 'main');
 
+    const pushHead = async () => {
+      const tip = await git(checkout, 'rev-parse', 'HEAD');
+      await git(checkout, 'push', 'origin', `${tip}:refs/heads/${branch}`);
+
+      return tip;
+    };
+
     await git(checkout, 'commit', '--allow-empty', '-m', 'fast');
-    let head = await git(checkout, 'rev-parse', 'HEAD');
-    await git(checkout, 'push', 'origin', `${head}:refs/heads/${branch}`);
+    let head = await pushHead();
 
     if (trackedBefore)
       await git(checkout, 'branch', `--set-upstream-to=origin/${branch}`);
@@ -411,13 +871,15 @@ test.for([
     const running = coordinator.send('open the pull request');
     t.onTestFinished(() => gate.open());
     await gate.entered;
-    let state = 'OPEN';
+    let state: 'OPEN' | 'MERGED' | undefined = 'OPEN';
     let nodeId = 'PR_7';
 
     const makeWatch = (cwd: string) =>
       new RepositoryWatch(cwd, async (command, args, options) => {
         if (command !== 'gh')
           return commands.runCommand(command, args, options);
+
+        if (!state) throw new Error('pull request unavailable');
 
         assert.deepEqual(args.slice(0, 2), ['pr', 'view']);
 
@@ -504,8 +966,7 @@ test.for([
 
       if (!separate) {
         await git(checkout, 'branch', '--unset-upstream');
-        head = await git(checkout, 'rev-parse', 'HEAD');
-        await git(checkout, 'push', 'origin', `${head}:refs/heads/${branch}`);
+        head = await pushHead();
       }
     }
 
@@ -562,11 +1023,26 @@ test.for([
 
     if (claimed.kind !== 'claimed') assert.fail(JSON.stringify(claimed));
 
-    if (trackedAfter) {
+    if (trackedAfter || advanced) {
+      if (advanced) state = undefined;
+
       await git(checkout, 'branch', `--set-upstream-to=origin/${branch}`);
       await watch.readPullRequest();
       assert.equal(watch.snapshot?.upstream, `origin/${branch}`);
       await git(checkout, 'branch', '--unset-upstream');
+    }
+
+    const marker = upstreamObservation(
+      join(checkout, '.git'),
+      observedRequest(pr, nodeId),
+    )!;
+
+    if (advanced) {
+      await watch.readPullRequest();
+      assert.equal(watch.snapshot?.upstream, undefined);
+      assert.ok(upstreamUnseen(marker));
+      await git(checkout, 'commit', '--allow-empty', '-m', 'advance');
+      head = await pushHead();
     }
 
     await merge(other, branch);
@@ -585,6 +1061,7 @@ test.for([
       !openedPr ||
       trackedBefore ||
       trackedAfter ||
+      advanced ||
       restart ||
       observer === 'same checkout' ||
       reusedUrl;
@@ -611,6 +1088,18 @@ esac`,
           state = 'MERGED';
           await watch.readPullRequest();
           assert.equal(watch.snapshot?.pullRequest?.state, 'MERGED');
+
+          if (advanced) {
+            assert.equal(watch.snapshot.commit, head);
+            assert.equal(watch.snapshot.pullRequest.commit, head);
+            assert.ok(existsSync(marker));
+
+            assert.ok(
+              watch.upstreamObserved(
+                pullRequestIdentity(watch.snapshot.pullRequest)!,
+              ),
+            );
+          }
 
           assert.deepEqual(watch.snapshot?.pullRequest?.creation, {
             repositoryId: 'R_1',

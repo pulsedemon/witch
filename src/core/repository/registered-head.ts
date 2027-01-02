@@ -343,6 +343,15 @@ export async function restoredUpstream(
 
   if (!commit) return;
 
+  return restoredUpstreamAt(git, branch, commit);
+}
+
+/** a restore in another worktree can move this tip's proof into its archive. */
+export function restoredUpstreamAt(
+  git: Git,
+  branch: string,
+  commit: string,
+): Promise<RestoredUpstream> {
   return withCurrentProof(git, async (current) => {
     const history = await proofsFor(git, digest([branch, commit]), current);
     const head = { branch, commit, current: current?.text };

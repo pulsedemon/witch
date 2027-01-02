@@ -1,18 +1,31 @@
 import { createHash } from 'node:crypto';
 import { constants, lstatSync } from 'node:fs';
-import { mkdir, rmdir, stat, type FileHandle } from 'node:fs/promises';
+import {
+  mkdir,
+  realpath,
+  rmdir,
+  stat,
+  type FileHandle,
+} from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { errorMessage } from '../../errors.js';
-import type { Repository, Run } from './repository.js';
+import { gitIn } from './checkout-git.js';
+import { statusEnv, type Repository, type Run } from './repository.js';
 import { tryOpenLocked } from '../../persistence/lock.js';
 import { pullRequestIdentity, type PullRequest } from './pull-requests.js';
-import type { RestoredUpstream } from './registered-head.js';
+import {
+  restoredUpstreamAt,
+  type RestoredUpstream,
+} from './registered-head.js';
+
+const keyFor = (identity: string) =>
+  createHash('sha256').update(identity).digest('hex');
 
 export function observationKey(request: PullRequest) {
   const reference = pullRequestIdentity(request);
 
-  if (reference) return createHash('sha256').update(reference).digest('hex');
+  if (reference) return keyFor(reference);
 }
 
 export const observationPath = (directory: string, key: string) =>
@@ -96,7 +109,48 @@ const lockRefs = (marker: string, shared: boolean) =>
     { shared },
   );
 
+async function directoryId(path: string) {
+  const { dev, ino } = await stat(path, { bigint: true });
+
+  return `${dev}:${ino}`;
+}
+
+const verifying = new Set<TrackingSample>();
+
+async function awaitingVerification(marker: string) {
+  const common = dirname(marker);
+
+  const matches = (identity: string) =>
+    observationPath(common, keyFor(identity)) === marker;
+
+  let directory: string | undefined;
+
+  for (const sample of verifying) {
+    const pending = sample.carried.some(({ admitted, tentative }) =>
+      [...admitted, ...tentative.keys()].some(matches),
+    );
+
+    // cleanup could already have its registration when the lookup succeeds.
+    const unrecorded = [...sample.admitted].some(
+      (identity) => identity !== sample.recorded && matches(identity),
+    );
+
+    if (!pending && !unrecorded) continue;
+
+    // only an unresolved lookup needs to hold the pr across clones.
+    if (!sample.directory) return true;
+
+    directory ??= await directoryId(common);
+
+    if (sample.directory === directory) return true;
+  }
+
+  return false;
+}
+
 export async function unrecordedObservation(marker: string) {
+  if (await awaitingVerification(marker)) return true;
+
   const refs = await lockRefs(marker, false);
 
   if (!refs) return true;
@@ -110,6 +164,8 @@ export async function observationsBusy(markers: string[]) {
   if (!markers.length) return false;
 
   for (const marker of markers) {
+    if (await awaitingVerification(marker)) return true;
+
     const lock = await lockUpstreamObservation(marker);
 
     if (!lock) return true;
@@ -121,6 +177,8 @@ export async function observationsBusy(markers: string[]) {
 }
 
 interface Publication {
+  branch: string;
+  commit: string;
   key: string;
   ref?: string;
 }
@@ -131,15 +189,25 @@ interface Unclassified {
   invalidated: boolean;
 }
 
-interface TrackingSample {
-  branch: string;
+interface Checkout {
+  cwd: string;
+  common: string;
+  directory: string;
+}
+
+interface Sightings {
   commit: string;
-  common?: string;
-  firstRead: number;
-  source: 'independent' | 'restored' | 'unset' | Unclassified;
-  last?: Publication;
+  directory?: string;
   tentative: Map<string, Unclassified[]>;
   admitted: Set<string>;
+}
+
+interface TrackingSample extends Sightings {
+  branch: string;
+  common?: string;
+  carried: Sightings[];
+  firstRead: number;
+  source: 'independent' | 'restored' | 'unset' | Unclassified;
   recorded?: string;
 }
 
@@ -181,6 +249,25 @@ function explained(
   });
 }
 
+function admitIndependent(
+  sample: TrackingSample,
+  tentative: Sightings['tentative'],
+  restored?: RestoredUpstream,
+) {
+  let refresh = false;
+
+  for (const [identity, pending] of tentative) {
+    if (pending.some((seen) => !explained(seen, restored))) {
+      sample.admitted.add(identity);
+      refresh = true;
+    }
+  }
+
+  tentative.clear();
+
+  return refresh;
+}
+
 function bind(sample: TrackingSample, identity: string) {
   const { source } = sample;
 
@@ -196,7 +283,6 @@ function bind(sample: TrackingSample, identity: string) {
 }
 
 interface PendingObservation {
-  marker: string;
   request: PullRequest;
   lock?: FileHandle;
   refs?: FileHandle;
@@ -206,7 +292,10 @@ interface PendingObservation {
 export class UpstreamObservations {
   private readonly observations = new Set<string>();
   private readonly invalidated = new Set<string>();
+  /** keyed by marker, since two clones can each await one for the same PR. */
   private readonly pending = new Map<string, PendingObservation>();
+  // an unset can end the sample before a later sighting needs the invalidated proof.
+  private last?: Publication;
   private tracking?: TrackingSample;
   private writing?: Promise<void>;
   private closed = false;
@@ -224,6 +313,92 @@ export class UpstreamObservations {
     );
   }
 
+  private track(sample?: TrackingSample) {
+    if (this.tracking === sample) return;
+
+    if (this.tracking) verifying.delete(this.tracking);
+
+    this.tracking = sample;
+
+    if (sample?.carried.length && !this.closed) verifying.add(sample);
+  }
+
+  private async locate(
+    resolveCheckout: boolean,
+  ): Promise<Checkout | undefined> {
+    try {
+      const cwd = resolveCheckout ? await realpath(this.cwd) : this.cwd;
+
+      const { stdout } = await this.run(
+        'git',
+        ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+        { cwd, timeout: 1000 },
+      );
+
+      const common = stdout.replace(/\n$/, '');
+
+      if (isAbsolute(common))
+        return { cwd, common, directory: await directoryId(common) };
+    } catch {
+      // retry on the next status read, even after an unset.
+    }
+  }
+
+  private async confirm(current: TrackingSample, checkout: Checkout) {
+    const { cwd, directory } = checkout;
+
+    current.carried = current.carried.filter((prior) => {
+      prior.directory ??= directory;
+
+      return prior.directory === directory;
+    });
+
+    const pending = current.carried.filter((prior) => prior.tentative.size);
+    const proofs = new Map<Sightings, RestoredUpstream>();
+
+    if (pending.length) {
+      const worktree = await directoryId(cwd).catch(() => undefined);
+
+      if (!worktree) return false;
+
+      for (const prior of pending) {
+        try {
+          // a restore at the new tip says nothing about tracking at the old one.
+          const env = await statusEnv(this.run, cwd);
+          const git = gitIn(cwd, AbortSignal.timeout(1000), undefined, env);
+
+          proofs.set(
+            prior,
+            await restoredUpstreamAt(git, current.branch, prior.commit),
+          );
+        } catch {
+          // retry the original tip's proof on the next status read.
+        }
+      }
+
+      const after = await this.locate(false);
+
+      if (
+        after?.directory !== directory ||
+        (await directoryId(this.cwd).catch(() => undefined)) !== worktree
+      )
+        return false;
+    }
+
+    for (const prior of current.carried) {
+      for (const identity of prior.admitted) current.admitted.add(identity);
+
+      prior.admitted.clear();
+      const proof = proofs.get(prior);
+
+      if (proof) admitIndependent(current, prior.tentative, proof);
+    }
+
+    current.carried = pending.filter((prior) => !proofs.has(prior));
+
+    return true;
+  }
+
   async sample(
     repository: Repository | undefined,
     firstRead: number,
@@ -234,25 +409,61 @@ export class UpstreamObservations {
 
     const { branch, commit, upstream } = repository;
 
+    if (this.last?.branch !== branch || this.last.commit !== commit)
+      this.last = undefined;
+
     if (!branch || branch === 'HEAD' || !commit) {
-      this.tracking = undefined;
+      this.track();
 
       return false;
     }
 
-    const sample = this.tracking;
+    const sample = this.tracking?.branch === branch ? this.tracking : undefined;
 
-    const current: TrackingSample =
-      sample?.branch === branch && sample.commit === commit
-        ? sample
-        : {
-            branch,
-            commit,
-            firstRead,
-            source: 'unset',
-            tentative: new Map(),
-            admitted: new Set(),
-          };
+    const fresh = (): TrackingSample => ({
+      branch,
+      commit,
+      firstRead,
+      source: 'unset',
+      carried: [],
+      tentative: new Map(),
+      admitted: new Set(),
+    });
+
+    let current = sample?.commit === commit ? sample : fresh();
+
+    // cleanup can restore tracking before the first status at the new tip.
+    if (
+      sample &&
+      sample !== current &&
+      (!upstream || sample.source === 'unset')
+    ) {
+      if (sample.recorded) sample.admitted.delete(sample.recorded);
+
+      current.carried = [...sample.carried];
+      const { commit, directory, admitted, tentative } = sample;
+
+      if (admitted.size || tentative.size)
+        current.carried.push({ commit, directory, admitted, tentative });
+    }
+
+    let checkout: Checkout | undefined;
+
+    if (current.carried.length) {
+      this.track(current);
+      checkout = await this.locate(true);
+
+      // a retry can find another clone at the same branch and commit.
+      if (
+        checkout &&
+        current.directory &&
+        checkout.directory !== current.directory
+      ) {
+        current = fresh();
+        this.last = undefined;
+        this.invalidated.clear();
+      }
+    }
 
     let refresh = false;
 
@@ -266,17 +477,20 @@ export class UpstreamObservations {
 
     const key = matched?.key;
 
-    const publication = key
-      ? {
-          key,
-          ref:
-            matched?.ref ??
-            (current.last?.key === key ? current.last.ref : undefined),
-        }
-      : undefined;
+    const publication =
+      matched && key
+        ? {
+            branch,
+            commit,
+            key,
+            ref:
+              matched.ref ??
+              (this.last?.key === key ? this.last.ref : undefined),
+          }
+        : undefined;
 
     if (restored && (!matched || matched.changed)) {
-      const before = publication ?? current.last;
+      const before = publication ?? this.last;
 
       if (upstream)
         current.source = {
@@ -291,15 +505,8 @@ export class UpstreamObservations {
       }
     } else {
       // resolve the earlier sighting before an unset invalidates this restoration.
-      for (const [identity, pending] of current.tentative) {
-        if (pending.some((seen) => !explained(seen, matched))) {
-          current.admitted.add(identity);
-          refresh = true;
-        }
-      }
-
-      current.tentative.clear();
-      current.last = publication;
+      refresh = admitIndependent(current, current.tentative, matched);
+      this.last = publication;
 
       if (key && (!upstream || upstream !== matched?.upstream))
         this.invalidated.add(key);
@@ -317,32 +524,34 @@ export class UpstreamObservations {
       if (identity) bind(current, identity);
     }
 
-    if (!upstream && !current.tentative.size && !current.admitted.size) {
-      this.tracking = undefined;
+    if (
+      !upstream &&
+      !current.tentative.size &&
+      !current.admitted.size &&
+      !current.carried.length
+    ) {
+      this.track();
 
       return false;
     }
 
-    this.tracking = current;
+    this.track(current);
 
-    if (!current.common) {
-      try {
-        const { stdout } = await this.run(
-          'git',
-          ['rev-parse', '--path-format=absolute', '--git-common-dir'],
-          { cwd: this.cwd, timeout: 1000 },
-        );
+    if (!current.common || current.carried.length) {
+      if (!current.carried.length) checkout ??= await this.locate(false);
 
-        const directory = stdout.replace(/\n$/, '');
+      const hadCommon = !!current.common;
+      current.common = undefined;
 
-        if (isAbsolute(directory)) {
-          current.common = directory;
+      if (!checkout) return refresh;
 
-          return true;
-        }
-      } catch {
-        // the sample stays pending through an unset while the common directory is unavailable.
-      }
+      current.directory = checkout.directory;
+      const carried = current.carried.length;
+
+      if (carried && !(await this.confirm(current, checkout))) return refresh;
+
+      current.common = checkout.common;
+      refresh ||= !hadCommon || current.carried.length < carried;
     }
 
     return refresh;
@@ -379,8 +588,7 @@ export class UpstreamObservations {
     sample.recorded = identity;
     this.observations.add(identity);
 
-    if (!this.pending.has(identity))
-      this.pending.set(identity, { marker, request });
+    if (!this.pending.has(marker)) this.pending.set(marker, { request });
 
     return this.flush();
   }
@@ -389,37 +597,36 @@ export class UpstreamObservations {
     const previous = this.writing;
 
     const flush = async () => {
-      for (const [identity, pending] of this.pending) {
+      for (const [marker, pending] of this.pending) {
         try {
-          const intent = intentPath(pending.marker);
+          const intent = intentPath(marker);
 
           try {
             await mark(intent);
           } catch (error) {
-            pending.lock ??= await lockUpstreamObservation(
-              pending.marker,
-            ).catch(() => undefined);
+            pending.lock ??= await lockUpstreamObservation(marker).catch(
+              () => undefined,
+            );
 
-            if (!pending.lock)
-              pending.refs ??= await lockRefs(pending.marker, true);
+            if (!pending.lock) pending.refs ??= await lockRefs(marker, true);
 
             throw error;
           }
 
           await pending.refs?.close();
           pending.refs = undefined;
-          pending.lock ??= await lockUpstreamObservation(pending.marker);
+          pending.lock ??= await lockUpstreamObservation(marker);
 
           if (!pending.lock) continue;
 
-          await mark(pending.marker);
+          await mark(marker);
 
           await rmdir(intent).catch((error: unknown) => {
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
           });
 
           await pending.lock.close();
-          this.pending.delete(identity);
+          this.pending.delete(marker);
         } catch (error) {
           pending.failure ??= errorMessage(error).trim();
         }
@@ -472,10 +679,21 @@ export class UpstreamObservations {
   failure(request?: PullRequest): string | undefined {
     const identity = request && pullRequestIdentity(request);
 
-    return identity ? this.pending.get(identity)?.failure : undefined;
+    if (!identity) return;
+
+    const common = this.tracking?.common;
+
+    if (common)
+      return this.pending.get(upstreamObservation(common, request)!)?.failure;
+
+    for (const pending of this.pending.values())
+      if (pending.failure && pullRequestIdentity(pending.request) === identity)
+        return pending.failure;
   }
 
   close(): void {
     this.closed = true;
+
+    if (this.tracking) verifying.delete(this.tracking);
   }
 }
