@@ -1,21 +1,29 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { constants, promises as files } from 'node:fs';
-import { chmod, open, readdir } from 'node:fs/promises';
+import { chmod, open, readdir, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import { onTestFinished, test, vi } from 'vitest';
 import type { MockInstance } from 'vitest';
-import { refreshInstall } from '../../../src/core/repository/install-refresh.js';
+import {
+  refreshInstall,
+  type InstallProgress,
+} from '../../../src/core/repository/install-refresh.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
 import {
   InterruptedRebuild,
   sharedRebuild,
 } from '../../../src/core/repository/shared-rebuild.js';
 import { openLocked } from '../../../src/persistence/lock.js';
+import {
+  installed,
+  skipped,
+  pollAfterPublication,
+} from '../../fixtures/install-refresh.js';
 import { git } from '../../fixtures/git.js';
-import { merged, refreshStep } from '../../fixtures/merged.js';
+import { refreshStep, withGit } from '../../fixtures/merged.js';
 import { configureGitEnvironment } from '../../fixtures/merged-environment.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { within } from '../../fixtures/within.js';
@@ -29,10 +37,10 @@ interface WorkerResult {
   calls: string[][];
 }
 
-function worker(install: string, failing = false) {
+function worker(install: string, { failing = false, mergeCommit = '' } = {}) {
   const child = fork(
     new URL('../../fixtures/shared-rebuild.mts', import.meta.url),
-    [install, failing ? 'fail' : 'ok'],
+    [install, failing ? 'fail' : 'ok', mergeCommit],
     {
       cwd: install,
       execArgv: ['--import', import.meta.resolve('tsx')],
@@ -92,22 +100,15 @@ function worker(install: string, failing = false) {
 }
 
 async function installation() {
-  const fixture = await merged();
-  const install = join(fixture.root, 'install');
-  await git(fixture.root, 'clone', fixture.origin, install);
+  const { install, other, rebuilt } = await installed();
   const head = await git(install, 'rev-parse', 'HEAD');
 
-  return {
-    ...fixture,
-    install,
-    head,
-    rebuilt: `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', head)}, for its next start.`,
-  };
+  return { install, other, head, rebuilt: await rebuilt() };
 }
 
 test('a waiting process retains the failed attempt after a later rebuild succeeds', async () => {
   const { install, rebuilt } = await installation();
-  const builder = worker(install, true);
+  const builder = worker(install, { failing: true });
   await builder.stage('build');
   const waiter = worker(install);
   await waiter.stage('waiting');
@@ -127,7 +128,7 @@ test('a waiting process retains the failed attempt after a later rebuild succeed
 });
 
 test('cancelling a waiter leaves the builder running and reports the original reason', async () => {
-  const { install, rebuilt } = await installation();
+  const { install, head, rebuilt } = await installation();
   const builder = worker(install);
   await builder.stage('build');
   const waiter = worker(install);
@@ -138,7 +139,7 @@ test('cancelling a waiter leaves the builder running and reports the original re
   assert.equal(cancelled.originalReason, true);
   assert.deepEqual(cancelled.calls, []);
   assert.equal(builder.child.exitCode, null);
-  const later = worker(install);
+  const later = worker(install, { mergeCommit: head });
   await later.stage('waiting');
   builder.child.send('finish');
   const result = await builder.result;
@@ -186,6 +187,229 @@ test('a killed builder cannot leave a prior success for its waiter and a later r
   );
 });
 
+test('a waiter on a different base gets its own attempt when the builder dies without a receipt', async () => {
+  const { install, recorded, run, calls } = await installed();
+  const builder = worker(install);
+  await builder.stage('build');
+  pollAfterPublication(builder.closed);
+  const waiting = Promise.withResolvers<void>();
+
+  const result = refreshInstall(install, 'release', run, {
+    notice: () => waiting.resolve(),
+  });
+
+  await Promise.race([
+    waiting.promise,
+    result.then(() => assert.fail('did not join')),
+  ]);
+
+  builder.child.kill('SIGKILL');
+  await builder.closed;
+  assert.equal(await result, skipped(install, 'release'));
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await recorded(), ['main', 'release']);
+});
+
+test('a waiter cannot fetch a missing merge from a promisor before admission', async () => {
+  const { root, install, other, run } = await installed();
+  const builder = worker(install);
+  await builder.stage('build');
+  await git(other, 'commit', '--allow-empty', '-m', 'after fetch');
+  await git(other, 'push');
+  const mergeCommit = await git(other, 'rev-parse', 'HEAD');
+  await git(install, 'config', 'remote.origin.promisor', 'true');
+  pollAfterPublication(builder.result);
+  const waiting = Promise.withResolvers<void>();
+
+  // Git 2.43 ignores GIT_NO_LAZY_FETCH.
+  await withGit(
+    root,
+    ['merge-base'],
+    'delete process.env.GIT_NO_LAZY_FETCH;',
+    async () => {
+      const result = refreshInstall(install, 'main', run, {
+        mergeCommit,
+        notice: () => waiting.resolve(),
+        held: async () => 'a peer took the checkout',
+      });
+
+      await Promise.race([
+        waiting.promise,
+        result.then(() => assert.fail('did not join')),
+      ]);
+
+      builder.child.send('finish');
+      assert.match(await result, /a peer took the checkout/);
+    },
+  );
+
+  // cat-file can fetch the object it is checking.
+  await assert.rejects(
+    git(
+      install,
+      '-c',
+      'protocol.file.allow=never',
+      'cat-file',
+      '-e',
+      mergeCommit,
+    ),
+    { code: 1 },
+  );
+});
+
+test.each(['main', 'release'])(
+  'a waiter on another base reports its own result when %s leads',
+  async (base) => {
+    const { install, recorded, rebuilt, run, calls } = await installed();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const other = base === 'main' ? 'release' : 'main';
+    const progress: InstallProgress = {};
+
+    const building = refreshInstall(install, base, run, {
+      held: async () => {
+        entered.resolve();
+        await release.promise;
+
+        return undefined;
+      },
+    });
+
+    await Promise.race([entered.promise, building]);
+    pollAfterPublication(building);
+    const waiting = Promise.withResolvers<void>();
+
+    const joining = refreshInstall(install, other, run, {
+      progress,
+      mergeCommit: await git(install, 'rev-parse', 'HEAD'),
+      notice: () => waiting.resolve(),
+    });
+
+    try {
+      const first = await within(
+        Promise.race([waiting.promise, joining]),
+        5000,
+        "the joiner's waiting notice",
+      );
+
+      assert.equal(first, undefined, 'the joiner finished without waiting');
+    } finally {
+      release.resolve();
+      await Promise.allSettled([building, joining]);
+    }
+
+    const expected = async (branch: string) =>
+      branch === 'main' ? rebuilt() : skipped(install, branch);
+
+    assert.equal(await building, await expected(base));
+    assert.equal(await joining, await expected(other));
+    assert.equal(!!progress.built, other === 'main');
+    assert.deepEqual(calls, ['install', 'build']);
+    assert.deepEqual(await recorded(), ['release']);
+  },
+);
+
+test.each(['late merge', 'cancelled', 'unknown merge', 'moved checkout'])(
+  'a joined build cannot settle an uncovered request (%s)',
+  async (scenario) => {
+    const { install, other, run, calls, recorded } = await installed();
+    const first = await git(install, 'rev-parse', 'HEAD');
+    await git(other, 'commit', '--allow-empty', '-m', 'before fetch');
+    await git(other, 'push');
+    const staged = await git(other, 'rev-parse', 'HEAD');
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+
+    const leader = refreshInstall(install, 'main', async (_, args) => {
+      if (refreshStep(args) === 'build') {
+        entered.resolve();
+        await finish.promise;
+
+        if (scenario === 'moved checkout')
+          await writeFile(join(install, '.git/HEAD'), first + '\n');
+      }
+
+      return { stdout: '' };
+    });
+
+    await Promise.race([entered.promise, leader]);
+    pollAfterPublication(leader);
+    const abort = new AbortController();
+    const progress: InstallProgress = {};
+
+    const joining = async (mergeCommit?: string, waiting?: InstallProgress) => {
+      const joined = Promise.withResolvers<void>();
+
+      const result = refreshInstall(install, 'main', run, {
+        mergeCommit,
+        progress: waiting,
+        signal: waiting && abort.signal,
+        notice: () => joined.resolve(),
+      });
+
+      await Promise.race([
+        joined.promise,
+        result.then(() => assert.fail('did not join')),
+      ]);
+
+      return { result };
+    };
+
+    let late: Promise<string> | undefined;
+    let covered: Promise<string> | undefined;
+    let expected: string;
+
+    try {
+      await git(other, 'commit', '--allow-empty', '-m', 'after fetch');
+      await git(other, 'push');
+      expected = await git(other, 'rev-parse', 'HEAD');
+
+      late = (
+        await joining(
+          scenario === 'unknown merge' ? undefined : expected,
+          progress,
+        )
+      ).result;
+
+      if (scenario === 'late merge' || scenario === 'cancelled')
+        covered = (await joining(first)).result;
+
+      if (scenario === 'cancelled') abort.abort();
+    } finally {
+      finish.resolve();
+      await Promise.allSettled([leader, late, covered]);
+    }
+
+    if (scenario === 'moved checkout') {
+      assert.match(await leader, /unconfirmed/);
+      assert.equal(await late, skipped(install));
+      assert.deepEqual(calls, []);
+      assert.deepEqual(await recorded(), ['main']);
+
+      return;
+    }
+
+    if (covered) {
+      assert.equal(await covered, await leader);
+      assert.match(await covered, new RegExp(staged.slice(0, 7)));
+    }
+
+    if (scenario === 'cancelled') {
+      await assert.rejects(late, (error) => error === abort.signal.reason);
+      assert.deepEqual(calls, []);
+      assert.deepEqual(await recorded(), ['main']);
+
+      return;
+    }
+
+    assert.match(await late, new RegExp(expected.slice(0, 7)));
+    assert.equal(progress.built, true);
+    assert.equal(await git(install, 'rev-parse', 'HEAD'), expected);
+    assert.deepEqual(calls, ['install', 'build']);
+    assert.deepEqual(await recorded(), []);
+  },
+);
+
 test('a completed joined rebuild resumes without fetching or reporting an intervening revision', async () => {
   const { install, other, head, rebuilt } = await installation();
   const builder = worker(install);
@@ -201,6 +425,7 @@ test('a completed joined rebuild resumes without fetching or reporting an interv
   };
 
   const joined = refreshInstall(install, 'main', run, {
+    mergeCommit: head,
     progress,
     notice: () => waiting.resolve(),
   });

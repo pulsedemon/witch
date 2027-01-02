@@ -18,17 +18,26 @@ import { fileURLToPath } from 'node:url';
 import { quote } from '../../../src/shell.js';
 import { runCommand } from '../../../src/core/repository/command.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
-import { refreshInstall } from '../../../src/core/repository/install-refresh.js';
+import {
+  refreshInstall,
+  retryDue,
+  type InstallProgress,
+} from '../../../src/core/repository/install-refresh.js';
 import * as staging from '../../../src/core/review/expanded-review.js';
 import type { Run } from '../../../src/core/repository/repository.js';
 import { openLocked } from '../../../src/persistence/lock.js';
 import { scratch } from '../../fixtures/scratch.js';
+import {
+  installed,
+  pollAfterPublication,
+} from '../../fixtures/install-refresh.js';
 import { watchGuard } from '../../fixtures/lock-guard.js';
 import {
   idle,
   merged,
   pullRequest,
   refreshStep,
+  withGit,
   write,
 } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
@@ -141,7 +150,9 @@ test('a source edit after the checkout check stays local to the install', async 
   const stage = staging.stageCommit;
 
   vi.spyOn(staging, 'stageCommit').mockImplementationOnce(async (...args) => {
-    await writeFile(file, 'local');
+    // a size change lets git status skip the clean filter.
+    await writeFile(file, 'modified');
+    await utimes(file, 1, 1);
     await stage(...args);
   });
 
@@ -157,6 +168,8 @@ test('a source edit after the checkout check stays local to the install', async 
         const output = resolve(project, args[5]!);
         await mkdir(output);
         await copyFile(join(source, 'src/cli.ts'), join(output, 'cli.js'));
+        await git(install, 'config', 'filter.probe.clean', 'false');
+        await git(install, 'config', 'filter.probe.required', 'true');
       }
 
       return { stdout: '' };
@@ -170,7 +183,12 @@ test('a source edit after the checkout check stays local to the install', async 
     'verified',
   );
 
-  assert.equal(await readFile(file, 'utf8'), 'local');
+  await assert.rejects(
+    git(install, 'status', '--porcelain=v2'),
+    /clean filter.*failed/,
+  );
+
+  assert.equal(await readFile(file, 'utf8'), 'modified');
   await assert.rejects(stat(marker), { code: 'ENOENT' });
   assert.ok(source);
   await assert.rejects(stat(source), { code: 'ENOENT' });
@@ -517,6 +535,7 @@ test('an install stays locked through install and build, aliases share it, and a
       const waiting = Promise.withResolvers<void>();
 
       const contender = refreshInstall(target, 'main', run, {
+        mergeCommit: head,
         notice: () => waiting.resolve(),
       });
 
@@ -568,7 +587,162 @@ test('an install stays locked through install and build, aliases share it, and a
   }
 });
 
-test('revision reporting holds the install lock and names the built commit even after HEAD moves', async () => {
+test('a failed ref check reports the completed build and keeps the refresh pending', async () => {
+  const { root, install, recorded } = await installed();
+  const revision = await git(install, 'rev-parse', '--short', 'HEAD');
+  const progress: InstallProgress = {};
+
+  const result = await withGit(
+    root,
+    ['for-each-ref'],
+    `
+if (existsSync('built')) {
+  console.error('ref check unavailable');
+  process.exit(1);
+}
+`,
+    () =>
+      refreshInstall(
+        install,
+        'main',
+        async (_, args) => {
+          if (refreshStep(args) === 'build')
+            await writeFile(join(install, 'built'), '');
+
+          return { stdout: '' };
+        },
+        { progress },
+      ),
+  );
+
+  assert.match(
+    result,
+    new RegExp(
+      `Witch built ${revision}.*ref check unavailable.*unconfirmed`,
+      's',
+    ),
+  );
+
+  assert.equal(progress.built, undefined);
+  assert.equal(progress.retrying, 'unconfirmed');
+  assert.deepEqual(await recorded(), ['main']);
+});
+
+async function interruptedReport() {
+  const fixture = await installed();
+  const { install, recorded, run } = fixture;
+  const revision = await git(install, 'rev-parse', '--short', 'HEAD');
+  const progress: InstallProgress = {};
+  const stop = new AbortController();
+
+  await assert.rejects(
+    refreshInstall(
+      install,
+      'main',
+      async (...args) => {
+        const result = await run(...args);
+
+        if (args[1][2] === 'exec') stop.abort();
+
+        return result;
+      },
+      { progress, signal: stop.signal },
+    ),
+    (error) => error === stop.signal.reason,
+  );
+
+  assert.equal(progress.built, true);
+  assert.equal(progress.result, undefined);
+  assert.deepEqual(await recorded(), ['main']);
+
+  return { ...fixture, revision, progress };
+}
+
+test('a resumed report names the built revision when Git cannot read the upstream', async () => {
+  const { root, install, recorded, calls, run, progress, revision } =
+    await interruptedReport();
+
+  const text = await withGit(
+    root,
+    ['--format=%(upstream:short)'],
+    "console.error('upstream unavailable'); process.exit(1);",
+    () => refreshInstall(install, 'main', run, { progress }),
+  );
+
+  assert.match(
+    text,
+    new RegExp(
+      `Witch built ${revision}.*upstream unavailable.*unconfirmed.*will try again`,
+      's',
+    ),
+  );
+
+  assert.equal(progress.built, undefined);
+  assert.equal(progress.retrying, 'unconfirmed');
+  assert.deepEqual(calls, refreshCommands);
+  assert.deepEqual(await recorded(), ['main']);
+});
+
+test.each(['before', 'during'])(
+  'a newer build that finishes %s a resumed report leaves no retry due',
+  async (when) => {
+    const { install, other, recorded, calls, run, progress, revision } =
+      await interruptedReport();
+
+    await git(other, 'commit', '--allow-empty', '-m', 'newer merge');
+    await git(other, 'push');
+    const expected = await git(other, 'rev-parse', 'HEAD');
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+
+    const newer = refreshInstall(install, 'main', async (...args) => {
+      if (when === 'during' && args[1][2] === 'exec') {
+        entered.resolve();
+        await finish.promise;
+      }
+
+      return run(...args);
+    });
+
+    if (when === 'before') await newer;
+    else {
+      await Promise.race([
+        entered.promise,
+        newer.then(() => assert.fail('no build')),
+      ]);
+
+      pollAfterPublication(newer);
+    }
+
+    let joined = false;
+
+    const resume = refreshInstall(install, 'main', run, {
+      progress,
+      notice: () => {
+        joined = true;
+        finish.resolve();
+      },
+    });
+
+    try {
+      assert.equal(
+        await resume,
+        `Witch built ${revision}, but the checkout changed. The build is unconfirmed.`,
+      );
+    } finally {
+      finish.resolve();
+      await newer;
+    }
+
+    assert.equal(joined, when === 'during');
+    assert.equal(await git(install, 'rev-parse', 'HEAD'), expected);
+    assert.deepEqual(calls, [...refreshCommands, ...refreshCommands]);
+    assert.deepEqual(await recorded(), []);
+    assert.equal(await retryDue(install), undefined);
+  },
+);
+
+test('revision reporting holds the install lock and names the unconfirmed build when HEAD moves', async () => {
   const { root, origin, tip } = await merged();
   const install = join(root, 'install');
   await git(root, 'clone', origin, install);
@@ -632,7 +806,7 @@ exec ${quote(realGit)} "$@"
       else {
         assert.equal(
           await result,
-          `Rebuilt Witch at ${head}, for its next start.`,
+          `Witch built ${head}, but the checkout changed. The build is unconfirmed. Witch will try again.`,
         );
 
         assert.equal(await git(install, 'rev-parse', 'HEAD'), tip);

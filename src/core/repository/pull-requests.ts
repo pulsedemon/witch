@@ -38,6 +38,8 @@ export const pullRequestSchema = z.object({
 });
 
 export type PullRequest = z.infer<typeof pullRequestSchema> & {
+  /** the commit that landed on the base, which can differ from the head after a squash or rebase. */
+  mergeCommit?: string;
   /** GitHub's identity from the same read as the head. */
   nodeId?: string;
   /** GitHub's creation second and repository for a merged, same-repository pr. */
@@ -112,6 +114,7 @@ const pullRequestView = gitHubPullRequestFields.extend({
   isDraft: z.boolean().nullish(),
   isCrossRepository: z.boolean().nullish(),
   mergedAt: z.string().nullish(),
+  mergeCommit: z.object({ oid: z.string() }).nullish(),
   statusCheckRollup: z
     .array(
       z.union([
@@ -135,16 +138,14 @@ const pullRequestView = gitHubPullRequestFields.extend({
     .nullish(),
 });
 
-/**
- * reads the `gh pr view` fields id, createdAt, headRepository, number, state, statusCheckRollup, url,
- * isCrossRepository, headRefName, headRefOid, baseRefName, mergeable, mergeStateStatus, reviewDecision, isDraft and mergedAt.
- */
 export function parsePullRequest(json: string): PullRequest {
   const view = pullRequestView.parse(JSON.parse(json));
   const { state, mergeable, mergedAt, statusCheckRollup } = view;
 
   const pullRequest: PullRequest = {
     ...fromGitHub(view),
+    ...(state === 'MERGED' &&
+      view.mergeCommit && { mergeCommit: view.mergeCommit.oid }),
     ...(view.id ? { nodeId: view.id } : {}),
     ...(view.isCrossRepository ? { fork: true } : {}),
   };

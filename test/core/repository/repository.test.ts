@@ -644,6 +644,7 @@ test("a pull request's check rollup distinguishes no checks, running checks and 
       view({
         state: 'MERGED',
         statusCheckRollup: [],
+        mergeCommit: { oid: 'b'.repeat(40) },
         mergedAt: '2026-11-05T04:02:04Z',
       }),
     ),
@@ -654,6 +655,7 @@ test("a pull request's check rollup distinguishes no checks, running checks and 
       branch: 'feat/x',
       commit: 'a1b2c3',
       base: 'develop',
+      mergeCommit: 'b'.repeat(40),
       mergedAt: '2026-11-05T04:02:04Z',
     },
   );
@@ -1110,7 +1112,7 @@ test('the watch reads the pull request once per branch, again when the branch ch
 
     assert.match(
       fields ?? '',
-      /,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,reviewDecision,isDraft,mergedAt$/,
+      /,headRefName,headRefOid,baseRefName,mergeable,mergeStateStatus,reviewDecision,isDraft,mergedAt,mergeCommit$/,
     );
 
     const settled = published;

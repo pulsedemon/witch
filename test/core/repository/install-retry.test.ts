@@ -11,7 +11,6 @@ import {
 } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
-import timers from 'node:timers/promises';
 import { onTestFinished, test, vi } from 'vitest';
 import { NativeStop } from '../../../src/agents/shutdown.js';
 import {
@@ -31,6 +30,11 @@ import {
   retryRefresh,
 } from '../../../src/core/repository/install-refresh.js';
 import type { Run } from '../../../src/core/repository/repository.js';
+import {
+  installed,
+  skipped,
+  pollAfterPublication,
+} from '../../fixtures/install-refresh.js';
 import { scratch } from '../../fixtures/scratch.js';
 import { merge, merged, refreshStep, withGit } from '../../fixtures/merged.js';
 import { git } from '../../fixtures/git.js';
@@ -48,37 +52,6 @@ import {
 } from '../../fixtures/within.js';
 
 configureGitEnvironment();
-
-async function installed() {
-  const { root, origin, other } = await merged({ 'a.txt': 'a\n' });
-  const install = join(root, 'install');
-  await git(root, 'clone', origin, install);
-  const calls: string[] = [];
-
-  const run: Run = async (_, args) => {
-    calls.push(refreshStep(args));
-
-    return { stdout: '' };
-  };
-
-  const recorded = async () => {
-    const cwd = join(install, '.git');
-    const bases = [];
-
-    for await (const name of files.glob('witch-refresh-pending.*', { cwd }))
-      bases.push((await readFile(join(cwd, name), 'utf8')).split('\n')[0]);
-
-    return bases.sort();
-  };
-
-  const rebuilt = async () =>
-    `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', 'HEAD')}, for its next start.`;
-
-  return { root, origin, other, install, calls, run, recorded, rebuilt };
-}
-
-const skipped = (install: string, base = 'main') =>
-  `Witch's checkout at ${install} isn't clean on ${base}, so it wasn't rebuilt. Witch rebuilds it once it is clean on ${base}.`;
 
 test('prepared and committed hooks see the new index and a failing post-merge hook still allows the build', async () => {
   const { install, other, run, calls, rebuilt } = await installed();
@@ -693,63 +666,40 @@ test('a pass leaves a file that only shares the record prefix', async () => {
   assert.equal(await readFile(stray, 'utf8'), text);
 });
 
-/** wake a waiting refresh when the builder publishes, without waiting out its poll interval. */
-function pollAfterPublication(builder: Promise<string>) {
-  const delay = timers.setTimeout;
+test('a timer posts the staged revision without credit when HEAD moves during the build', async () => {
+  const { install, recorded, run } = await installed();
+  const head = await git(install, 'rev-parse', 'HEAD');
+  await git(install, 'switch', '-c', 'other');
+  await refreshInstall(install, 'main', run);
+  await git(install, 'switch', 'main');
+  const reports: string[][] = [];
 
-  const poll = vi
-    .spyOn(timers, 'setTimeout')
-    .mockImplementation((ms, value, options) =>
-      ms === 100 ? builder.then(() => value) : delay(ms, value, options),
-    );
+  assert.equal(
+    await retryRefresh(
+      install,
+      'main',
+      new AbortController().signal,
+      (text, outcome) => reports.push([text, outcome]),
+      {
+        run: async (_, args) => {
+          if (refreshStep(args) === 'build')
+            await writeFile(join(install, '.git/HEAD'), head + '\n');
 
-  syncBuiltinESMExports();
-
-  onTestFinished(() => {
-    poll.mockRestore();
-    syncBuiltinESMExports();
-  });
-}
-
-test("a refresh that joins another base's rebuild keeps its own base recorded", async () => {
-  const { install, recorded, rebuilt } = await installed();
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-
-  const building = refreshInstall(install, 'main', async () => {
-    entered.resolve();
-    await release.promise;
-
-    return { stdout: '' };
-  });
-
-  await entered.promise;
-  pollAfterPublication(building);
-  const waiting = Promise.withResolvers<void>();
-
-  const joining = refreshInstall(
-    install,
-    'release',
-    () => Promise.reject(new Error('the joiner ran its own build')),
-    { notice: () => waiting.resolve() },
+          return { stdout: '' };
+        },
+      },
+    ),
+    undefined,
   );
 
-  try {
-    const first = await within(
-      Promise.race([waiting.promise, joining]),
-      5000,
-      "the joiner's waiting notice",
-    );
+  assert.deepEqual(reports, [
+    [
+      `Witch built ${await git(install, 'rev-parse', '--short', head)}, but the checkout changed. The build is unconfirmed. Witch will try again.`,
+      'unconfirmed',
+    ],
+  ]);
 
-    assert.equal(first, undefined, 'the joiner finished without waiting');
-  } finally {
-    release.resolve();
-    await Promise.allSettled([building, joining]);
-  }
-
-  assert.equal(await building, await rebuilt());
-  assert.equal(await joining, await rebuilt());
-  assert.deepEqual(await recorded(), ['release']);
+  assert.deepEqual(await recorded(), ['main']);
 });
 
 test('a retry whose build fails after its install returns the failure, posts nothing and is not recorded again', async () => {

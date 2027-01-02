@@ -5,16 +5,19 @@ import { z } from 'zod';
 import { errorMessage } from '../../errors.js';
 import { replaceFile, unlessGone } from '../../persistence/json.js';
 import { holdBranchAbsence } from './branch-hold.js';
+import { headGit } from './branch-refs.js';
 import {
   CheckoutBusy,
   changed,
+  checkObjectId,
   fastForward,
   fetchRemote,
   gitIn,
   guardBuild,
-  pendingMerge,
+  isAncestor,
   isFetchRefConflict,
   lockCheckout,
+  pendingMerge,
   read,
   reconcilePull,
   unlessExit1,
@@ -52,8 +55,7 @@ export interface InstallProgress {
   binding?: Awaited<ReturnType<typeof upstreamBinding>>;
   /** the generation covered by this checkout, or true for a retry that hasn't read its record yet. */
   recorded?: string | true;
-  /** report the failure even though the refresh stays pending. */
-  retrying?: boolean;
+  retrying?: 'failed' | 'unconfirmed';
   installed?: boolean;
   built?: boolean;
   /** the post-abort reconcile of `checkout` failed. */
@@ -72,7 +74,7 @@ export function installNotices(notice: (text: string) => void) {
   return (
     base: string,
     text: string,
-    outcome: 'built' | 'failed' | 'skipped',
+    outcome: 'built' | 'failed' | 'skipped' | 'unconfirmed',
   ) => {
     if (outcome === 'built') failures.delete(base);
     else if (outcome === 'failed') {
@@ -338,9 +340,11 @@ export async function refreshInstall(
     held,
     closing,
     pullRequest,
+    mergeCommit,
   }: {
     /** the merged pull request's URL, which names the repository its base belongs to. */
     pullRequest?: string;
+    mergeCommit?: string;
     signal?: AbortSignal;
     /** Witch's close, whose `NativeStop` deadline releases a stopped build. */
     closing?: AbortSignal;
@@ -377,7 +381,7 @@ export async function refreshInstall(
     return progress.result;
   }
 
-  const { recorded } = progress;
+  const { recorded, built: reporting } = progress;
   delete progress.retrying;
 
   // a fresh request needs its own deadline so a stop doesn't prevent recording it
@@ -398,46 +402,114 @@ export async function refreshInstall(
   const current = () => unlessGone(readFile(pending, 'utf8'));
   let settled = false;
 
-  const outcome = await sharedRebuild(directory, rebuild, {
-    record: recorded
-      ? undefined
-      : async () => {
-          const generation = `${base}\n${randomUUID()}${pullRequest ? `\n${pullRequest}` : ''}`;
-          await replaceFile(pending, generation);
-          progress.recorded = generation;
+  const attempt = (record?: () => Promise<void>) =>
+    sharedRebuild(directory, rebuild, {
+      base,
+      accept: async (result) => {
+        if (reporting) return false;
 
-          await removeInterruptedWrites(directory, pending).catch(
-            (error: unknown) =>
-              notice?.(
-                `Witch couldn't remove an interrupted refresh write: ${errorMessage(error)}`,
-              ),
+        if (!result?.built) return result?.head === undefined;
+
+        if (!result.head || !mergeCommit) return false;
+
+        try {
+          checkObjectId(mergeCommit);
+          checkObjectId(result.head);
+
+          const history = gitIn(root, signal, undefined, {
+            ...process.env,
+            GIT_NO_REPLACE_OBJECTS: '1',
+            GIT_GRAFT_FILE: '/dev/null',
+            GIT_NO_LAZY_FETCH: '1',
+            GIT_ALLOW_PROTOCOL: '',
+          });
+
+          return (
+            mergeCommit === result.head ||
+            (await isAncestor(history, mergeCommit, result.head))
           );
-        },
-    settle: async () => {
-      if (settled && (await current()) === progress.recorded)
-        await rm(pending, { force: true });
-    },
-    signal,
-    closing,
-    failure,
-    waiting: () =>
-      notice?.(
-        `Another Witch is rebuilding Witch at ${root}; waiting for its result.`,
-      ),
-  });
+        } catch {
+          // the waiter can be the first to fetch the merge.
+          signal?.throwIfAborted();
+
+          return false;
+        }
+      },
+      record,
+      settle: async () => {
+        if (settled && (await current()) === progress.recorded)
+          await rm(pending, { force: true });
+      },
+      signal,
+      closing,
+      failure,
+      waiting: () =>
+        notice?.(
+          `Another Witch is rebuilding Witch at ${root}; waiting for its result.`,
+        ),
+    });
+
+  // a completed build owes only its notice, even after waiting for another builder.
+  const request = reporting || recorded === true ? undefined : record;
+  let outcome = await attempt(recorded ? undefined : request);
+
+  while (!outcome) {
+    signal?.throwIfAborted();
+    outcome = await attempt(request);
+  }
 
   if (outcome.built) {
     progress.installed = true;
     progress.built = true;
     progress.result = outcome.text;
-  } else if (outcome.retrying) progress.retrying = true;
+  } else if (outcome.head) {
+    delete progress.built;
+    progress.result = outcome.text;
+    progress.retrying = 'unconfirmed';
+  } else if (outcome.retrying) progress.retrying = 'failed';
 
   return outcome.text;
+
+  async function record() {
+    // another waiter can have replaced our generation before we re-enter admission.
+    if (progress.recorded && (await current()) !== undefined) return;
+
+    const generation = `${base}\n${randomUUID()}${pullRequest ? `\n${pullRequest}` : ''}`;
+    await replaceFile(pending, generation);
+    progress.recorded = generation;
+
+    await removeInterruptedWrites(directory, pending).catch((error: unknown) =>
+      notice?.(
+        `Witch couldn't remove an interrupted refresh write: ${errorMessage(error)}`,
+      ),
+    );
+  }
+
+  /** a resumed install must still belong to the upstream its fast-forward used. */
+  async function checkUpstream(upstream?: string) {
+    const binding = progress.binding;
+
+    const active = upstream
+      ? await upstreamBinding(git, base, upstream)
+      : undefined;
+
+    const matches =
+      active &&
+      binding &&
+      active.upstream === binding.upstream &&
+      active.source === binding.source &&
+      active.remote?.name === binding.remote?.name &&
+      active.remote?.url === binding.remote?.url;
+
+    const target = matches ? await upstreamCommit(git, base) : undefined;
+
+    return { active, matches, target };
+  }
 
   async function rebuild(): Promise<RebuildResult> {
     const generation = await current();
 
-    if (generation === undefined) {
+    if (generation === undefined && !reporting) {
       progress.result = `The recorded rebuild of Witch's checkout at ${root} was already attempted.`;
 
       return { text: progress.result, built: false };
@@ -482,12 +554,15 @@ export async function refreshInstall(
 
       progress.root ??= lock.top;
       const checkout = (progress.checkout ??= {});
+
+      if (reporting) return await report(checkout.head!, generation);
+
       const status = await read(git);
 
       if (
         status.branch !== base ||
         changed(status) ||
-        (checkout.done && !progress.built && (await pendingMerge(git))) ||
+        (checkout.done && (await pendingMerge(git))) ||
         (checkout.head &&
           status.commit !== checkout.head &&
           status.commit !== checkout.target)
@@ -527,29 +602,9 @@ export async function refreshInstall(
         if (entered) return entered;
       }
 
-      // a resumed install must still belong to the upstream its fast-forward used
-      const binding = progress.binding;
+      const { active, matches, target } = await checkUpstream(status.upstream);
 
-      const active = status.upstream
-        ? await upstreamBinding(git, base, status.upstream)
-        : undefined;
-
-      const matches =
-        active &&
-        binding &&
-        active.upstream === binding.upstream &&
-        active.source === binding.source &&
-        active.remote?.name === binding.remote?.name &&
-        active.remote?.url === binding.remote?.url;
-
-      const target = matches ? await upstreamCommit(git, base) : undefined;
-
-      if (!active || !target) {
-        // an interrupted revision notice still belongs to the build that finished, but can't clear the new request
-        if (progress.built) return await report(checkout.head!);
-
-        return active && !matches ? rebound : missing;
-      }
+      if (!active || !target) return active && !matches ? rebound : missing;
 
       // a changed checkout, a stop or an unresolved backup keeps the refresh pending.
       settled = true;
@@ -629,91 +684,89 @@ export async function refreshInstall(
         progress.installed = true;
       }
 
-      if (!progress.built) {
-        // the fast-forward is confirmed from here, so a stop needs no reconciling query
-        building = true;
+      // the fast-forward is confirmed from here, so a stop needs no reconciling query
+      building = true;
 
-        const result = await guardBuild(
-          git,
-          base,
-          head,
-          async (guard, snapshot) => {
-            const source = join(snapshot, 'source');
-            const cwd = join(lock.top, snapshot);
+      const result = await guardBuild(
+        git,
+        base,
+        head,
+        async (guard, snapshot) => {
+          const source = join(snapshot, 'source');
+          const cwd = join(lock.top, snapshot);
 
-            try {
-              await stage(join(lock.top, source));
+          try {
+            await stage(join(lock.top, source));
 
-              const changed = await dependenciesChanged(
-                lock.top,
+            const changed = await dependenciesChanged(
+              lock.top,
+              cwd,
+              head,
+              staging,
+              closing,
+            );
+
+            // the retry waits for a clean checkout, as with any edit git status reports
+            if (changed === 'visible') return 'moved';
+
+            // the live index hides these edits, so a retry would refuse them again. failing consumes the request.
+            if (changed.length)
+              throw new Error(
+                `Git's index reports ${changed.join(', ')} unchanged, but the files differ from ${head.slice(0, 8)}.`,
+              );
+
+            staging.throwIfAborted();
+
+            // pnpm 10 checks patch mtimes relative to its process cwd. let Git check content
+            // and use --dir for the installed project's configuration and dependency state.
+            await run(
+              'pnpm',
+              [
+                '--dir',
+                '..',
+                'exec',
+                'node',
+                join(source, 'scripts/build.mjs'),
+                'dist',
+                '--refresh',
+              ],
+              {
                 cwd,
-                head,
-                staging,
-                closing,
-              );
-
-              // the retry waits for a clean checkout, as with any edit git status reports
-              if (changed === 'visible') return 'moved';
-
-              // the live index hides these edits, so a retry would refuse them again. failing consumes the request.
-              if (changed.length)
-                throw new Error(
-                  `Git's index reports ${changed.join(', ')} unchanged, but the files differ from ${head.slice(0, 8)}.`,
-                );
-
-              staging.throwIfAborted();
-
-              // pnpm 10 checks patch mtimes relative to its process cwd. let Git check content
-              // and use --dir for the installed project's configuration and dependency state.
-              await run(
-                'pnpm',
-                [
-                  '--dir',
-                  '..',
-                  'exec',
-                  'node',
-                  join(source, 'scripts/build.mjs'),
-                  'dist',
-                  '--refresh',
-                ],
-                {
-                  cwd,
-                  timeout: 300_000,
-                  // a second install could pick up edits made after the frozen install.
-                  env: {
-                    ...process.env,
-                    npm_config_verify_deps_before_run: 'error',
-                    pnpm_config_verify_deps_before_run: 'error',
-                  },
-                  ...(signal ? { signal } : {}),
-                  ...(closing ? { release: closing } : {}),
-                  // the build defers SIGTERM across the two dist renames.
-                  killSignal: 'SIGTERM',
-                  locks: lock.handles(),
-                  checkout: guard,
+                timeout: 300_000,
+                // a second install could pick up edits made after the frozen install.
+                env: {
+                  ...process.env,
+                  npm_config_verify_deps_before_run: 'error',
+                  pnpm_config_verify_deps_before_run: 'error',
                 },
-              );
-            } catch (error) {
-              throw signal?.aborted ? signal.reason : error;
-            }
-          },
-          closing,
-        );
+                ...(signal ? { signal } : {}),
+                ...(closing ? { release: closing } : {}),
+                // the build defers SIGTERM across the two dist renames.
+                killSignal: 'SIGTERM',
+                locks: lock.handles(),
+                checkout: guard,
+              },
+            );
+          } catch (error) {
+            throw signal?.aborted ? signal.reason : error;
+          }
+        },
+        closing,
+      );
 
-        building = false;
+      building = false;
 
-        if (result !== 'built') {
-          settled = false;
+      if (result !== 'built') {
+        settled = false;
 
-          if (result === 'moved') delete progress.installed;
+        if (result === 'moved') delete progress.installed;
 
-          return result === 'busy' ? busy : moved;
-        }
-
-        progress.built = true;
+        return result === 'busy' ? busy : moved;
       }
 
-      return await report(head);
+      progress.built = true;
+
+      return await report(head, generation);
     } catch (error) {
       if (error instanceof RetainedBackup) {
         settled = false;
@@ -741,10 +794,56 @@ export async function refreshInstall(
     }
   }
 
-  async function report(head: string): Promise<RebuildResult> {
+  async function report(
+    head: string,
+    generation: string | undefined,
+  ): Promise<RebuildResult> {
+    let canSettle = settled;
+    settled = false;
+    const revision = await git('rev-parse', '--short', head);
+    const ref = `refs/heads/${base}`;
+    let reason = 'the checkout changed';
+
+    try {
+      const refs = headGit(git, base);
+
+      if (reporting) {
+        const upstream = await refs(
+          'for-each-ref',
+          '--format=%(upstream:short)',
+          ref,
+        );
+
+        canSettle = !!(await checkUpstream(upstream)).target;
+      }
+
+      const current = await refs(
+        'for-each-ref',
+        '--format=%(HEAD) %(refname) %(objectname)',
+        ref,
+      );
+
+      if (current === `* ${ref} ${head}`) {
+        settled = canSettle;
+
+        return {
+          text: `Rebuilt Witch at ${revision}, for its next start.`,
+          head,
+          built: true,
+        };
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      reason = `Git couldn't confirm the checkout: ${errorMessage(error).trim()}`;
+    }
+
+    const retrying = generation !== undefined;
+
     return {
-      text: `Rebuilt Witch at ${await git('rev-parse', '--short', head)}, for its next start.`,
-      built: true,
+      text: `Witch built ${revision}, but ${reason}. The build is unconfirmed.${retrying ? ' Witch will try again.' : ''}`,
+      head,
+      built: false,
+      retrying,
     };
   }
 }
@@ -754,7 +853,7 @@ export async function retryRefresh(
   root: string,
   base: string,
   signal: AbortSignal,
-  notice: (text: string) => void,
+  notice: (text: string, outcome: 'built' | 'unconfirmed') => void,
   {
     run,
     held,
@@ -779,7 +878,8 @@ export async function retryRefresh(
       closing,
     });
 
-    if (progress.built) notice(text);
+    if (progress.built) notice(text, 'built');
+    else if (progress.retrying === 'unconfirmed') notice(text, 'unconfirmed');
     else if (progress.retrying) return text;
   } catch (error) {
     return error === signal.reason ? rollback : errorMessage(error).trim();

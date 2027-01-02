@@ -702,7 +702,19 @@ test('a merge cleanup reports the shared rebuild waiting notice and its complete
   let cleanup: Promise<unknown> | undefined;
 
   try {
-    const { origin, tip } = await mergedOrigin(root, project);
+    const { origin, tip, base } = await mergedOrigin(root, project);
+
+    const mergeCommit = await git(
+      origin,
+      'commit-tree',
+      `${tip}^{tree}`,
+      '-p',
+      base,
+      '-m',
+      'squash',
+    );
+
+    await git(origin, 'update-ref', 'refs/heads/main', mergeCommit, tip);
     const install = join(root, 'install');
     await git(root, 'clone', origin, install);
     const entered = Promise.withResolvers<void>();
@@ -721,13 +733,18 @@ test('a merge cleanup reports the shared rebuild waiting notice and its complete
 
     void builder.catch(() => {});
     await within(entered.promise, 5000, 'the shared build');
-    cleanup = coordinator.cleanUpMerge(pullRequest(tip), install);
+
+    cleanup = coordinator.cleanUpMerge(
+      { ...pullRequest(tip), mergeCommit },
+      install,
+    );
+
     void cleanup.catch(() => {});
     const waiting = `Another Witch is rebuilding Witch at ${install}; waiting for its result.`;
     await when(coordinator, () => notices(coordinator).includes(waiting));
     assert.equal(coordinator.snapshot.phase, 'cleaning');
     release.resolve();
-    const rebuilt = `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', tip)}, for its next start.`;
+    const rebuilt = `Rebuilt Witch at ${await git(install, 'rev-parse', '--short', mergeCommit)}, for its next start.`;
     assert.equal(await builder, rebuilt);
     assert.equal(await cleanup, true);
     assert.deepEqual(notices(coordinator).slice(-2), [waiting, rebuilt]);
