@@ -47,6 +47,7 @@ function fixture(
     skills: [],
     subagents: [],
     backgroundCommands: [],
+    unlistedCommands: [],
     agents: [],
     usage: {},
     accounts: {},

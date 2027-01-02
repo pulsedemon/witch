@@ -104,7 +104,7 @@ interface LinkHost {
 
   subscribe(listener: () => void): () => void;
 
-  output: Pick<ConversationOutput, 'display' | 'background' | 'launchEvent'>;
+  output: ConversationOutput;
 
   notice: Coordinator['notice'];
 
@@ -351,7 +351,7 @@ export class SessionLink {
   /** the transcript row of the familiar's end, which a later turn's pruning of the familiar no longer leads to. */
   private ownedFamiliarEvent(event: OwnedFamiliarEvent): string | undefined {
     if (event.type !== 'subagent') {
-      this.host.output.launchEvent(event);
+      this.host.output.sessionEvent(event);
 
       return;
     }
@@ -1225,6 +1225,8 @@ export class SessionLink {
 
     for (const event of events) this.host.output.background(event);
 
+    this.host.output.unlisted([]);
+
     return {
       native: undefined,
       nativeRunning: false,
@@ -1283,10 +1285,9 @@ export class SessionLink {
       }
 
       this.switching?.capture();
-      const ended = this.ended();
 
       host.publish({
-        ...ended,
+        ...this.ended(),
         requests: host
           .snapshot()
           .requests.filter(
@@ -1295,14 +1296,11 @@ export class SessionLink {
               this.ownedFamiliars.requested(request.id),
           ),
       });
-    } else if (event.type === 'request-resolved') {
-      host.publish({
-        requests: host.snapshot().requests.filter(({ id }) => id !== event.id),
-      });
-    } else if (event.type === 'requests-changed') {
-      host.publish({
-        requests: StartupRequests.change(host.snapshot().requests, event),
-      });
+    } else if (
+      event.type === 'request-resolved' ||
+      event.type === 'requests-changed'
+    ) {
+      host.output.sessionEvent(event);
     } else if (event.type === 'notice') {
       host.notice(event.text, { save: !event.transient });
     } else if (event.type === 'skills') {
@@ -1335,6 +1333,8 @@ export class SessionLink {
 
       if (!this.switching?.receive(event.command) && this.live(agent))
         host.output.background(event, conversation.cwd);
+    } else if (event.type === 'unlisted-commands') {
+      if (this.live(agent)) host.output.unlisted(event.commands);
     } else if (event.type === 'workflow-started') {
       if (currentConnection && this.live(agent)) host.publish({});
     } else if (event.type === 'running') {

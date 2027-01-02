@@ -742,6 +742,7 @@ test("a familiar's name and kind with line breaks stay on its sidebar row", asyn
 });
 
 test("a running familiar's time ticks once a second, also when it starts after the sidebar shows", async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
   const { app, coordinator } = fake({});
 
   const ui = show(
@@ -757,19 +758,13 @@ test("a running familiar's time ticks once a second, also when it starts after t
 
     coordinator.publish({
       subagents: [
-        {
-          id: 'a',
-          name: 'map code',
-          kind: '',
-          status: 'running',
-          startedAt: Date.now() - 5000,
-          rows: { start: 'row' },
-        },
+        { ...familiar('a', 'map code'), startedAt: Date.now() - 5000 },
       ],
     });
 
     await until('the familiar', () => ui.text().includes('FAMILIARS'));
     const first = seconds();
+    vi.advanceTimersByTime(1000);
     await until('a tick', () => seconds() > first);
   } finally {
     ui.unmount();
@@ -1191,6 +1186,8 @@ test('after a Codex reroute the status line drops the effort until the shown mod
 });
 
 test('while the agent works, activity sits below a separator against the composer, counts seconds, and leaves at idle', async () => {
+  // the row counts on useTick's shared setTimeout, read through Date
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
   const { app, coordinator } = fake({ phase: 'running' });
   const ui = show(createElement(App, { coordinator: app, onExit: () => {} }));
 
@@ -1210,8 +1207,10 @@ test('while the agent works, activity sits below a separator against the compose
   try {
     await until('the activity row', () => activity.exec(row())?.[2] === '0');
     assert.equal(row(2), '');
+    vi.advanceTimersByTime(1000);
     await until('a second later', () => activity.exec(row())?.[2] === '1');
     coordinator.publish({ phase: 'idle' });
+    vi.advanceTimersByTime(50);
     await until('the row gone', () => !ui.text().includes('ESC TO INTERRUPT'));
   } finally {
     ui.unmount();

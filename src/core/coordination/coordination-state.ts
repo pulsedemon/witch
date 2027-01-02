@@ -356,6 +356,9 @@ export function taskActivity(
   return { familiars, brews: commands };
 }
 
+const unlistedRefusal =
+  'Codex has not listed a command from an ended turn yet. Once it is listed or finishes, retry';
+
 export function checkTaskTake(snapshot: Snapshot | undefined): void {
   if (snapshot?.phase !== 'idle' || snapshot.sourceReserved)
     throw new Error('Wait for idle before taking a task.');
@@ -377,6 +380,9 @@ export function checkTaskRelease(
     throw new Error(
       'Stop the running familiars and brews before releasing the task. Let other background commands finish or stop them. Wait for pending command exit reports, then retry.',
     );
+
+  if (snapshot?.unlistedCommands.length)
+    throw new Error(`${unlistedRefusal} before releasing the task.`);
 }
 
 export function checkTaskChoice(snapshot: Snapshot | undefined): void {
@@ -384,6 +390,9 @@ export function checkTaskChoice(snapshot: Snapshot | undefined): void {
     throw new Error(
       'Stop the running familiars and brews before choosing or reserving a task. Let other background commands finish or stop them. Wait for pending command exit reports, then retry.',
     );
+
+  if (snapshot?.unlistedCommands.length)
+    throw new Error(`${unlistedRefusal} before choosing or reserving a task.`);
 }
 
 /** names unregistered sessions where a refusal asks the user to restart or close them. */
