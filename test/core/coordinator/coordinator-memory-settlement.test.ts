@@ -311,22 +311,20 @@ for (const busy of [false, true])
     assert.equal(await onMain(f, 'compact.md'), true);
   });
 
-test('a live brew and a finished familiar leave completed turn notes publishable', async (t) => {
+test("a turn saves with its own brew running, then the brew's later writes and the next turn's notes are archived together", async (t) => {
   const f = await fixture();
   t.onTestFinished(() => f.coordinator.close());
   const { options } = f.a.sessions.at(-1)!;
 
-  options.onEvent({
-    type: 'command',
-    command: {
-      id: 'watch',
-      description: 'watch',
-      startedAt: 0,
-      status: 'running',
-    },
-  });
+  const brew = (status: 'running' | 'completed') =>
+    options.onEvent({
+      type: 'command',
+      command: { id: 'watch', description: 'watch', startedAt: 0, status },
+    });
 
   f.a.onSend = async () => {
+    brew('running');
+
     for (const status of ['running', 'completed'] as const)
       options.onEvent({
         type: 'subagent',
@@ -336,7 +334,128 @@ test('a live brew and a finished familiar leave completed turn notes publishable
 
   await f.coordinator.send('remember-port');
   assert.equal(await f.memory.read(main, await f.note()), 'Use port 4567.');
+  const accepted = await f.memory.resolve(main);
+  const workspace = f.workspace();
+  const earlier = 'global/brew.md';
+
+  f.a.onSend = async () => {
+    await writeFile(join(workspace.root, earlier), 'earlier');
+    brew('completed');
+  };
+
+  await f.coordinator.send('remember:current');
+  assert.ok(f.coordinator.snapshot.completedTurn);
+  assert.deepEqual(f.coordinator.snapshot.backgroundCommands, []);
+  assert.equal(await f.memory.resolve(main), accepted);
+  assert.equal(await workspace.revision(), accepted);
+  const archive = await onlyMemoryArchive(workspace);
+  assert.equal(await readFile(join(archive, earlier), 'utf8'), 'earlier');
+
+  assert.equal(
+    await readFile(join(archive, await f.notes()), 'utf8'),
+    'current',
+  );
 });
+
+for (const late of [false, true])
+  test(`an unlisted command that writes and exits ${late ? 'after' : 'before'} the clean baseline ${late ? 'blocks' : 'allows'} the next turn's save`, async (t) => {
+    const f = await fixture();
+    t.onTestFinished(() => f.coordinator.close());
+    const { session } = f.a.sessions.at(-1)!;
+    const workspace = f.coordinator['workspace']!;
+    const begin = workspace.begin.bind(workspace);
+    const accepted = await f.memory.resolve(main);
+    let running = true;
+    Object.defineProperty(session, 'backgroundActive', { get: () => running });
+
+    vi.spyOn(workspace, 'begin').mockImplementationOnce(async (...args) => {
+      const baseline = late ? await begin(...args) : undefined;
+      await writeFile(join(workspace.root, 'global/brew.md'), 'unlisted');
+      running = false;
+
+      return baseline ?? begin(...args);
+    });
+
+    await f.coordinator.send('remember:current');
+    assert.ok(f.coordinator.snapshot.completedTurn);
+    const archive = await onlyMemoryArchive(workspace);
+
+    assert.equal(
+      await readFile(join(archive, 'global/brew.md'), 'utf8'),
+      'unlisted',
+    );
+
+    const current = await f.notes();
+
+    if (late) {
+      assert.equal(await f.memory.resolve(main), accepted);
+      assert.equal(await readFile(join(archive, current), 'utf8'), 'current');
+    } else {
+      assert.equal(await accepts(f.memory, 'global/brew.md'), false);
+      assert.equal(await f.memory.read(main, current), 'current');
+    }
+  });
+
+for (const confirmed of [false, true])
+  test(`a brew that times out during setup ${confirmed ? 'allows a save after a late exit report' : 'keeps both writers’ notes off main'}`, async (context) => {
+    const f = await idleClaude(context);
+    const before = await f.published();
+    const list = { type: 'system', subtype: 'background_tasks_changed' };
+    const task = { task_id: 'brew', run_id: '2' };
+    const begin = f.workspace.begin.bind(f.workspace);
+
+    await f.emit({
+      ...list,
+      tasks: [{ ...task, task_type: 'local_bash', description: 'Write notes' }],
+    });
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await f.emit({ ...list, tasks: [] });
+
+    assert.equal(
+      f.coordinator.snapshot.backgroundCommands[0]?.awaitingExit,
+      true,
+    );
+
+    vi.spyOn(f.workspace, 'begin').mockImplementationOnce(async (...args) => {
+      const baseline = await begin(...args);
+      vi.advanceTimersByTime(10_000);
+      vi.useRealTimers();
+      assert.deepEqual(f.coordinator.snapshot.backgroundCommands, []);
+
+      if (confirmed)
+        await f.emit({
+          ...task,
+          type: 'system',
+          subtype: 'task_notification',
+          status: 'completed',
+          output_file: '',
+          summary: 'Background command "Write notes" completed (exit code 0)',
+        });
+
+      return baseline;
+    });
+
+    await turn(f, result('Done.'), async () => {
+      if (!confirmed) await note(f, 'brew.md', 'earlier');
+
+      await note(f, 'turn.md', 'current');
+    });
+
+    const project = relative(f.workspace.root, f.notes);
+
+    if (confirmed) {
+      assert.equal(
+        await f.memory.read(main, join(project, 'turn.md')),
+        'current',
+      );
+    } else {
+      assert.equal(await f.published(), before);
+      const archive = join(await onlyMemoryArchive(f.workspace), project);
+      assert.equal(await readFile(join(archive, 'brew.md'), 'utf8'), 'earlier');
+      assert.equal(await readFile(join(archive, 'turn.md'), 'utf8'), 'current');
+    }
+  });
 
 test("a completed turn's notes stay unread and off main while a run Claude Code started is active, and publish when it ends", async (context) => {
   const f = await idleClaude(context);
@@ -695,7 +814,7 @@ async function accepted() {
   const session = f.a.sessions.at(-1)!.session;
   const close = session.close.bind(session);
   const exit = Promise.withResolvers<void>();
-  // the scripted session reports its exit from the start; a real one does once its process has gone
+  // a real session reports exit only after its process has gone. the fixture starts with exit already resolved.
   Object.defineProperty(session, 'checkoutStopped', { value: exit.promise });
 
   session.close = async (options) => {

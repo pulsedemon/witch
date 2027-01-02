@@ -25,6 +25,7 @@ import { addInterruptedContext } from './handoff.js';
 import { StartupRequests } from './startup-requests.js';
 import type { Coordinator } from './coordinator.js';
 import type { SessionCoordination } from './coordination/coordination.js';
+import { liveBackground } from './coordination/coordination-state.js';
 import type { JobWatch } from './jobs/jobs.js';
 import {
   modelEffort,
@@ -119,7 +120,6 @@ interface LinkHost {
   warningStateRoot: string;
 }
 
-/** the open conversation's native session: connecting it, closing it and taking in its events. */
 export class SessionLink {
   private connected?: AgentSession;
   private switching?: SwitchWork;
@@ -174,7 +174,15 @@ export class SessionLink {
     const work = async () => {
       const strict = this.memoryOwner();
       const activity = await setup();
-      const runs = this.settlement.hasWriter ? undefined : this.independentRuns;
+      let runs = this.settlement.hasWriter ? undefined : this.independentRuns;
+
+      // setup may have archived an earlier writer's notes. check for later writes after the writer exits.
+      if (kind !== 'memory-edit' && runs !== undefined && !strict()) {
+        const alone = this.memoryOwner();
+
+        if (!alone() || (await this.host.workspace().isDirty()) || !alone())
+          runs = undefined;
+      }
 
       const ownsWrites = (save?: 'completed') =>
         save === 'completed' ? this.ownsRun(runs) : strict();
@@ -201,24 +209,19 @@ export class SessionLink {
     const runs = this.independentRuns;
     const workers = this.backgroundStarts;
 
-    const noWorkers = () => {
-      const { backgroundCommands, subagents } = this.host.snapshot();
-
-      return (
-        !backgroundCommands.length &&
-        !subagents.some((agent) => agent.status === 'running') &&
-        !this.connected?.backgroundActive &&
-        !this.connected?.commandActive
-      );
-    };
+    const noWorkers = () =>
+      workers === this.backgroundStarts &&
+      !liveBackground(this.host.snapshot()) &&
+      !this.connected?.backgroundActive &&
+      !this.connected?.commandActive &&
+      !this.connected?.commands?.unconfirmedExit;
 
     const { nativeRunning, sourceReserved } = this.host.snapshot();
 
     if ((!independent && nativeRunning) || sourceReserved || !noWorkers())
       return () => false;
 
-    return () =>
-      this.ownsRun(runs) && workers === this.backgroundStarts && noWorkers();
+    return () => this.ownsRun(runs) && noWorkers();
   }
 
   private settleRunOwnership(): void {
@@ -321,7 +324,7 @@ export class SessionLink {
     () => this.host.publish({}),
   );
 
-  /** whether a session's close leaves the familiar's row alone: Witch launched it, or took it for a runtime switch. */
+  /** keep rows for familiars Witch launched or a runtime switch has released from the source. */
   private readonly keepsFamiliar = (id: string) =>
     this.ownsFamiliar(id) || this.ownedFamiliars.released(id);
 
@@ -380,13 +383,9 @@ export class SessionLink {
     }
   }
 
-  /** the stop shutdown started, which `leave` joins in place of its own. */
   private ownedStop?: Promise<void>;
 
-  /**
-   * starts shutdown's stop of the familiars Witch owns once admission is `quiesced`, beside its other stops, so a slow
-   * interrupt spends none of their deadline. never rejects: `leave` joins the stop and reports what failed.
-   */
+  /** don't wait for the interrupt to finish before stopping familiars. this never rejects. `leave` collects failures. */
   stopOwnedFamiliars(
     quiesced: Promise<unknown> | undefined,
     deadline: number,
@@ -398,10 +397,7 @@ export class SessionLink {
     return this.ownedStop.catch(() => {});
   }
 
-  /**
-   * closes the session and stops the familiars Witch owns, and returns what failed. no familiar registers once admission
-   * is quiesced, so both stops start then and neither spends the other's share of the deadline.
-   */
+  /** once no new familiar can register, disconnect and stop familiars in parallel to preserve both deadlines. */
   private async leave(stop?: AgentStopOptions): Promise<unknown[]> {
     const failures: unknown[] = [];
     const failed = (error: unknown) => void failures.push(error);
@@ -515,8 +511,8 @@ export class SessionLink {
   }
 
   /**
-   * whether a cross-runtime choice can leave the source now. `kept` names the familiars Witch takes past the switch: those
-   * it owns at the interrupt, and only those a switch holds while a choice waits.
+   * `kept` names the familiars Witch can take past the switch. at interrupt it covers those Witch owns.
+   * while a choice waits it covers only those the switch holds.
    */
   canInterrupt(
     kept = (id: string) =>
@@ -879,7 +875,7 @@ export class SessionLink {
             !files.closed &&
             this.host.record() === conversation
           ) {
-            // a Witch turn this run raced owns the next completion; a peer answer or memory edit doesn't
+            // a Witch turn this run raced owns the next completion. a peer answer or memory edit doesn't.
             const eligible =
               event.run === 'completed' &&
               !event.background &&
@@ -979,7 +975,7 @@ export class SessionLink {
     }
   }
 
-  /** a session started here starts on the choice, so a stored model that fails to connect can be replaced; if it fails to connect or refuses the choice, it closes and the stored model stays. */
+  /** connect on the chosen model so a broken stored choice can be replaced. discard a new session that refuses it. */
   async changeModel(
     selection: ModelSelection,
     apply: (
@@ -1178,7 +1174,7 @@ export class SessionLink {
     if (failures.length) throw failures[0];
   }
 
-  /** disconnect waits for the append; a failure only shows a notice, so the answer and its delivery never depend on it. */
+  /** disconnect waits for the append. a failure shows a notice without blocking the answer. */
   private recordAnswerUsage(
     conversation: string,
     runtime: string,
@@ -1379,7 +1375,7 @@ export class SessionLink {
       host.output.display(castRow(event.cast, conversation.cwd));
     } else if (event.type === 'retracted') {
       for (const id of event.ids) {
-        // found by suffix: a row can belong to an earlier activity, and a message streamed across a turn's start has one in each.
+        // match by suffix because a message streamed across a turn's start has a row in each activity.
         // a withdrawn Skill call takes its cast row along
         const rows = host
           .snapshot()
@@ -1416,7 +1412,7 @@ export class SessionLink {
     }
   }
 
-  /** shows what a finished shell command changed in the checkout; a tool's own report moves the baseline past it. */
+  /** absorb a successful tool's diff so the next shell command doesn't report it again. */
   private observe(
     event: ToolEvent,
     id: string,
@@ -1434,7 +1430,7 @@ export class SessionLink {
       return;
     }
 
-    // Claude marks only the start; Codex marks the finish too, which covers a command whose start never arrived
+    // Claude marks only the start. Codex also marks the finish, which covers a missing start.
     const command = commands.delete(event.id) || !!event.command;
 
     if (event.diff) {
