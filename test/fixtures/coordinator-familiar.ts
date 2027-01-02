@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import type { TestContext } from 'vitest';
 import {
   admitFamiliar,
@@ -43,6 +44,9 @@ export async function runnerFor(t: TestContext) {
     { detached: true, stdio: 'ignore' },
   );
 
+  const exited = once(runner, 'exit');
+  // a failed spawn rejects this too, and the wait for `spawn` below reports it
+  exited.catch(() => {});
   let identity: ProcessIdentity | undefined = undefined;
 
   t.onTestFinished(async () => {
@@ -51,6 +55,7 @@ export async function runnerFor(t: TestContext) {
   });
 
   runner.unref();
+  await once(runner, 'spawn');
   identity = await identifyProcess(runner.pid!);
   assert.ok(identity);
   const slot: FamiliarSlot = { run: randomUUID() };
@@ -65,7 +70,7 @@ export async function runnerFor(t: TestContext) {
     carrier: process.pid,
   } as const;
 
-  return { identity, slot, action };
+  return { identity, slot, action, exited };
 }
 
 export function admit(

@@ -33,7 +33,7 @@ import { fetchBranch } from './branch-fetch.js';
 import { checkoutFiles } from './checkout-recovery.js';
 import {
   checkoutUpstream,
-  trackedCommit,
+  fetchTracked,
   upstreamCommit,
 } from './checkout-upstream.js';
 import type { BaseTracking } from './head-retention.js';
@@ -232,14 +232,9 @@ export async function fastForward(
   else {
     if (!tracking) throw new Error(`${base} has no upstream to pull from`);
 
-    await fetchRemote(git);
+    const commit = await fetchTracked(git, base, tracking);
 
-    if (!(await sameUpstream())) return false;
-
-    const commit = await trackedCommit(git, tracking);
-
-    if (!commit)
-      throw new Error('Git found no commit at the exact fast-forward ref.');
+    if (!commit) return false;
 
     target = commit;
   }

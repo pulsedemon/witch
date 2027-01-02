@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
+import {
+  fastForward,
+  gitIn,
+} from '../../../src/core/repository/checkout-git.js';
+import type { CheckoutProgress } from '../../../src/core/repository/checkout-git.js';
 import { matchesGitHub } from '../../../src/core/repository/head-retention.js';
 import { cleanUpMerge } from '../../../src/core/repository/merged.js';
 import type { MergeCleanup } from '../../../src/core/repository/merged.js';
@@ -145,6 +150,193 @@ test('a base moved immediately before its advance keeps the competing commit', a
   assert.equal(await git(checkout, 'rev-parse', 'main'), moved);
   assert.equal(await git(checkout, 'branch', '--show-current'), 'feat/x');
   assert.equal(await git(checkout, 'rev-parse', 'feat/x'), tip);
+});
+
+/** `remote` holds one character per byte, since Git allows names that aren't UTF-8. */
+const trackRemote = (checkout: string, remote: string, url: string) =>
+  appendFile(
+    join(checkout, '.git/config'),
+    `[remote "${remote}"]
+  url = ${url}
+  fetch = +refs/heads/*:refs/remotes/origin/*
+[branch "main"]
+  remote = ${remote}
+`,
+    'latin1',
+  );
+
+for (const [timing, remote] of [
+  ['fetch', 'origin'],
+  ['prepared hook', 'origin'],
+  ['prepared hook', 'raw\x80'],
+  ['prepared hook', 'e\xcc\x81'],
+] as const)
+  test(`a tracked pull preserves the checkout when the fetch URL of ${JSON.stringify(remote)} changes during the ${timing}`, async () => {
+    const { checkout, origin, other } = await merged();
+    const run = gitIn(checkout);
+    await run('switch', 'main');
+    const head = await run('rev-parse', 'HEAD');
+    const index = await run('ls-files', '--stage');
+
+    if (remote !== 'origin') await trackRemote(checkout, remote, origin);
+
+    await merge(other, 'feat/x');
+    const fetching = timing === 'fetch';
+    const ref = fetching ? 'refs/remotes/origin/main' : 'refs/heads/main';
+
+    const change = fetching
+      ? `git config remote.origin.url ${quote(other)}`
+      : `git config ${quote(`url.${other}.insteadOf`)} ${quote(origin)}`;
+
+    await writeFile(
+      join(checkout, '.git/hooks/reference-transaction'),
+      `#!/bin/sh
+if [ "$1" = prepared ] && grep -q ' ${ref}$'; then
+  ${change}
+fi
+`,
+      { mode: 0o755 },
+    );
+
+    const progress: CheckoutProgress = {};
+    const pull = fastForward(run, 'main', progress);
+
+    if (fetching) assert.equal(await pull, false);
+    else
+      await assert.rejects(
+        pull,
+        /main changed upstream while its fast-forward was prepared/,
+      );
+
+    assert.equal(await run('remote', 'get-url', 'origin'), other);
+    assert.equal(await run('rev-parse', 'refs/heads/main'), head);
+    assert.equal(await run('ls-files', '--stage'), index);
+    assert.equal(await exists(join(checkout, 'x.txt')), false);
+    assert.equal(await run('status', '--porcelain'), '');
+    assert.equal(progress.published, undefined);
+    assert.equal(progress.done, undefined);
+  });
+
+test('a tracked pull declines a detached checkout whose remotes have no default', async () => {
+  const { root, origin, checkout } = await merged();
+  const run = gitIn(checkout);
+  await run('switch', 'main');
+  await run('remote', 'rename', 'origin', 'up');
+  await run('remote', 'add', 'fork', join(root, 'fork.git'));
+  await run('switch', '--detach');
+  const head = await run('rev-parse', 'HEAD');
+  assert.equal(await run('remote', 'get-url', 'up'), origin);
+  assert.equal(await fastForward(run, 'main'), false);
+  assert.equal(await run('rev-parse', 'main'), head);
+});
+
+test('a checkout detached just before a tracked fetch declines the pull', async () => {
+  const { origin, checkout, other } = await merged();
+  const run = gitIn(checkout);
+  await run('switch', 'main');
+  await run('remote', 'rename', 'origin', 'fork');
+  await trackRemote(checkout, 'up', origin);
+  await run('fetch');
+  await run('config', 'fetch.all', 'true');
+  await merge(other, 'feat/x');
+  const head = await run('rev-parse', 'main');
+  let detached = false;
+
+  const detaching = Object.assign(async (...args: string[]) => {
+    const result = await run(...args);
+
+    if (args.includes('status') && !detached) {
+      detached = true;
+      await run('switch', '--detach');
+    }
+
+    return result;
+  }, run);
+
+  assert.equal(await fastForward(detaching, 'main'), false);
+  assert.equal(detached, true);
+  assert.equal(await run('rev-parse', 'main'), head);
+});
+
+test("a tracked pull skips a remote group that shares its remote's name", async () => {
+  const { root, origin, checkout, other } = await merged();
+  const mirror = join(root, 'mirror');
+  await git(root, 'clone', origin, mirror);
+  await git(mirror, 'commit', '--allow-empty', '-m', 'mirror');
+  const run = gitIn(checkout);
+  await run('switch', 'main');
+
+  for (const name of ['mirror1', 'mirror2']) {
+    await run('remote', 'add', name, mirror);
+
+    await run(
+      'config',
+      `remote.${name}.fetch`,
+      '+refs/heads/*:refs/remotes/origin/*',
+    );
+  }
+
+  await run('config', 'remotes.origin', 'mirror1 mirror2');
+  await merge(other, 'feat/x');
+  assert.equal(await fastForward(run, 'main'), true);
+
+  assert.equal(
+    await run('rev-parse', 'HEAD'),
+    await git(origin, 'rev-parse', 'main'),
+  );
+});
+
+test('a tracked pull stops when a rewrite of a remote without a URL changes', async () => {
+  const { checkout, origin, other } = await merged();
+  const run = gitIn(checkout);
+  await run('switch', 'main');
+  const head = await run('rev-parse', 'HEAD');
+  await run('config', '--unset', 'remote.origin.url');
+  await run('config', `url.${origin}.insteadOf`, 'origin');
+  await merge(other, 'feat/x');
+
+  await writeFile(
+    join(checkout, '.git/hooks/reference-transaction'),
+    `#!/bin/sh
+if [ "$1" = prepared ] && grep -q ' refs/heads/main$'; then
+  git config --unset ${quote(`url.${origin}.insteadOf`)}
+  git config ${quote(`url.${other}.insteadOf`)} origin
+fi
+`,
+    { mode: 0o755 },
+  );
+
+  await assert.rejects(
+    fastForward(run, 'main'),
+    /main changed upstream while its fast-forward was prepared/,
+  );
+
+  assert.equal(await run('rev-parse', 'refs/heads/main'), head);
+});
+
+test('a tracked pull with fetch.all ignores another remote that maps to the same tracking ref', async () => {
+  const { root, origin, checkout, other } = await merged();
+  const fork = join(root, 'fork');
+  await git(root, 'clone', origin, fork);
+  await git(fork, 'commit', '--allow-empty', '-m', 'fork');
+  const run = gitIn(checkout);
+  await run('switch', 'main');
+  await run('remote', 'add', 'fork', fork);
+
+  await run(
+    'config',
+    'remote.fork.fetch',
+    '+refs/heads/*:refs/remotes/origin/*',
+  );
+
+  await run('config', 'fetch.all', 'true');
+  await merge(other, 'feat/x');
+  assert.equal(await fastForward(run, 'main'), true);
+
+  assert.equal(
+    await run('rev-parse', 'HEAD'),
+    await git(origin, 'rev-parse', 'main'),
+  );
 });
 
 test('an unfetched upstream leaves the advance to the later pull failure', async () => {
