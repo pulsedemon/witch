@@ -638,6 +638,8 @@ export interface AgentSession {
   /** native work an explicit runtime switch must leave on its source. */
   readonly switchBlocked?: boolean;
   readonly commands?: {
+    /** a command can still write notes after its exit report times out. */
+    readonly unconfirmedExit?: boolean;
     switching?: (id: string, startedAt: number) => boolean;
     terminated?(id: string, startedAt: number): boolean;
   };
