@@ -9,6 +9,7 @@ import {
   baseTrackingMerge,
   idle,
   merge,
+  merged,
   pullRequest,
   url,
   withGh,
@@ -27,6 +28,86 @@ const retracked = {
   cleaned: false,
   text: '#7 merged: feat/x was already gone, but its base tracking changed, so its config and plans stayed.',
 };
+
+async function goneAfterUpstreamChange() {
+  const { checkout, other, root, tip } = await merged();
+  await merge(other, 'feat/x');
+  await git(checkout, 'switch', 'main');
+  await git(checkout, 'branch', '-D', 'feat/x');
+  const file = join(plans(checkout), 'x.md');
+  await write(file, plan);
+  const progress: MergeCleanup = { upstreamChanged: true, deleted: [] };
+  const pr = pullRequest(tip);
+  const clean = (cwd: string) => cleanUpMerge(cwd, pr, idle, { progress });
+
+  return { checkout, root, file, clean };
+}
+
+test('an inactive include through a symlink loop does not block cleanup after an upstream change', async () => {
+  const { checkout, file, clean } = await goneAfterUpstreamChange();
+  await symlink('loop', join(checkout, '.git/loop'));
+
+  await git(
+    checkout,
+    'config',
+    'includeIf.onbranch:never.path',
+    'loop/../tracking',
+  );
+
+  assert.deepEqual(await clean(checkout), {
+    cleaned: true,
+    text: '#7 merged: stayed on main and pulled. feat/x was already gone; removed plan x.md.',
+  });
+
+  assert.equal(await exists(file), false);
+});
+
+for (const from of ['a subdirectory', 'the root through a symlink and ..'])
+  test(`off-branch cleanup from ${from} retries when a relative include gains replacement tracking during status`, async () => {
+    const { checkout, root, file, clean } = await goneAfterUpstreamChange();
+    const included = join(checkout, '.git/actual/tracking');
+    await write(included, '');
+    let cwd = checkout;
+
+    if (from === 'a subdirectory') {
+      cwd = join(checkout, 'sub');
+      await mkdir(cwd);
+      await git(checkout, 'config', 'include.path', 'actual/tracking');
+    } else {
+      await mkdir(join(checkout, '.git/actual/nested'));
+      await symlink('actual/nested', join(checkout, '.git/link'));
+
+      await git(
+        checkout,
+        'config',
+        'includeIf.onbranch:main.path',
+        'link/../tracking',
+      );
+    }
+
+    const marker = join(root, 'includes-read');
+
+    const result = await withGit(
+      root,
+      ['--show-origin', '--porcelain=v2'],
+      `const marker = ${JSON.stringify(marker)};
+       if (args.includes('--show-origin')) writeFileSync(marker, '');
+       if (args.includes('status') && existsSync(marker))
+         writeFileSync(${JSON.stringify(included)}, '[branch "feat/x"]\\n remote = origin\\n');`,
+      () => clean(cwd),
+    );
+
+    assert.equal(result, 'retry');
+    assert.equal(await readFile(file, 'utf8'), plan);
+
+    assert.deepEqual(await clean(cwd), {
+      cleaned: false,
+      text: '#7 merged: stayed on main. feat/x was already gone, but its head upstream changed, so its config and plans stayed.',
+    });
+
+    assert.equal(await git(cwd, 'config', 'branch.feat/x.remote'), 'origin');
+    assert.equal(await readFile(file, 'utf8'), plan);
+  });
 
 /** the pre-status stamp includes `settings`, reached through a symlink, and its `..` target. */
 async function includeThroughSymlink(root: string, checkout: string) {
