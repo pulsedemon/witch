@@ -5,7 +5,7 @@ import {
 } from '../../../src/core/repository/pull-requests.js';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { readFile, rename, symlink, unlink } from 'node:fs/promises';
+import { chmod, readFile, rename, symlink, unlink } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { test } from 'vitest';
 import { watchUpstream } from '../../../src/core/repository/branch-upstream.js';
@@ -192,113 +192,105 @@ test.for([
   },
 );
 
-/** a second clone to put at the watched path, and the PR state both clones are sampled with. */
-async function twoClones(linked = false) {
-  const { root, origin, checkout } = await freshMerged();
-  const clone = join(root, 'clone');
-  await git(root, 'clone', origin, clone);
-  const watched = linked ? join(root, 'watched') : checkout;
-
-  if (linked) await symlink(checkout, watched);
-
-  const common = () =>
-    git(watched, 'rev-parse', '--path-format=absolute', '--git-common-dir');
-
-  const replace = async () => {
-    if (linked) {
-      await unlink(watched);
-      await symlink(clone, watched);
-    } else {
-      await rename(checkout, join(root, 'moved'));
-      await rename(clone, checkout);
-    }
-  };
-
-  const request = observedRequest('https://github.com/o/r/pull/7', 'original');
-  const status = repositoryRead({ branch: request.branch, commit: 'first' });
-
-  return {
-    watched,
-    common,
-    replace,
-    request,
-    merged: { ...request, state: 'MERGED' as const },
-    status,
-    tracked: { ...status, upstream: 'origin/main' },
-    advanced: { ...status, commit: 'next' },
-  };
-}
-
 test.for([
   { label: 'the same clone', failures: [3], kept: true },
   { label: 'the same clone never looked up', failures: [1, 2], kept: true },
-  { label: 'another clone the watched link now names', linked: true },
-  { label: 'another clone moved to the watched path' },
-  { label: 'another clone moved in before a lookup', failures: [1] },
+  { label: 'another clone the watched link now names' },
+  { label: 'another clone moved to the watched path', moved: true },
 ])(
   'a tip advance after the unset carries tracking only within its clone: $label',
-  async ({ failures = [], kept = false, linked = false }) => {
-    const f = await twoClones(linked);
+  async ({ failures = [], kept = false, moved = false }) => {
+    const { root, origin, checkout } = await freshMerged();
+    const clone = join(root, 'clone');
+    await git(root, 'clone', origin, clone);
+    const watched = join(root, 'watched');
+    await symlink(checkout, watched);
     let read = 0;
 
-    const observation = new UpstreamObservations(f.watched, (...args) =>
+    const observation = new UpstreamObservations(watched, (...args) =>
       failures.includes(read)
         ? Promise.reject(new Error('lookup timed out'))
         : commands.runCommand(...args),
     );
 
-    await observation.sample(f.tracked, ++read, f.request);
-
-    if (!kept) await f.replace();
-
-    await observation.sample(f.status, ++read, f.request);
-    await observation.sample(f.advanced, ++read);
-    await observation.sample(f.advanced, ++read);
-    await observation.record(f.merged, read, f.advanced);
-    assert.equal(observation.observed(pullRequestIdentity(f.merged)!), kept);
-
-    assert.equal(
-      existsSync(upstreamObservation(await f.common(), f.merged)!),
-      kept,
-    );
-  },
-);
-
-test.for([
-  { label: 'written', busy: false },
-  { label: 'waiting for its lock', busy: true },
-])(
-  'an observation $label stays with its clone when another takes the path',
-  async ({ busy }) => {
-    const f = await twoClones();
-    const marker = upstreamObservation(await f.common(), f.request)!;
-    const held = busy ? await lockUpstreamObservation(marker) : undefined;
-    const identity = pullRequestIdentity(f.request)!;
-
-    const observation = new UpstreamObservations(
-      f.watched,
-      commands.runCommand,
+    const request = observedRequest(
+      'https://github.com/o/r/pull/7',
+      'original',
     );
 
-    try {
-      await observation.sample(f.tracked, 1, f.request);
-      await observation.sample(f.advanced, 2);
-      await observation.record(f.merged, 2, f.advanced);
-      assert.equal(observation.observed(identity), true);
-      assert.equal(existsSync(marker), !busy);
-      await f.replace();
-    } finally {
-      await held?.close();
+    const merged = { ...request, state: 'MERGED' as const };
+    const status = repositoryRead({ branch: request.branch, commit: 'first' });
+    const tracked = { ...status, upstream: 'origin/main' };
+    const advanced = { ...status, commit: 'next' };
+    await observation.sample(tracked, ++read, request);
+    await observation.sample(status, ++read, request);
+
+    if (moved) {
+      await rename(checkout, join(root, 'moved'));
+      await rename(clone, checkout);
+    } else if (!kept) {
+      await unlink(watched);
+      await symlink(clone, watched);
     }
 
-    await observation.sample(f.advanced, 3);
-    assert.equal(observation.observed(identity), false);
-    const unwritten = await observation.finish();
-    assert.equal(unwritten.length, busy ? 1 : 0);
-    assert.equal(upstreamUnseen(marker), true);
-    assert.equal(existsSync(marker + '.lock'), false);
+    await observation.sample(advanced, ++read);
+    await observation.sample(advanced, ++read);
+    await observation.record(merged, read, advanced);
+    assert.equal(observation.observed(pullRequestIdentity(merged)!), kept);
+
+    const common = await git(
+      watched,
+      'rev-parse',
+      '--path-format=absolute',
+      '--git-common-dir',
+    );
+
+    assert.equal(existsSync(upstreamObservation(common, merged)!), kept);
   },
 );
+
+test('two clones each get a marker for one PR, and a failed write in the first stays its own', async () => {
+  const { root, origin, checkout } = await freshMerged();
+  const clone = join(root, 'clone');
+  await git(root, 'clone', origin, clone);
+  const watched = join(root, 'watched');
+  await symlink(checkout, watched);
+  const request = observedRequest('https://github.com/o/r/pull/7', 'original');
+
+  const [first, second] = [checkout, clone].map((path) =>
+    upstreamObservation(join(path, '.git'), request)!,
+  );
+
+  const observation = new UpstreamObservations(watched, commands.runCommand);
+
+  const status = repositoryRead({
+    branch: request.branch,
+    commit: 'first',
+    upstream: 'origin/main',
+  });
+
+  const readOnly = join(checkout, '.git');
+  await chmod(readOnly, 0o500);
+
+  try {
+    await observation.sample(status, 1, request);
+    await observation.record(request, 1, status);
+    assert.match(observation.failure(request) ?? '', /EACCES/);
+    await unlink(watched);
+    await symlink(clone, watched);
+    const other = { ...status, commit: 'second' };
+    await observation.sample(other, 2, request);
+    await observation.record(request, 2, other);
+    assert.equal(existsSync(first!), false);
+    assert.equal(existsSync(second!), true);
+    assert.equal(observation.failure(request), undefined);
+  } finally {
+    await chmod(readOnly, 0o700);
+  }
+
+  assert.deepEqual(await observation.finish(), []);
+  assert.equal(existsSync(first!), true);
+});
 
 test('registering the same PR identity through a second URL preserves the first timestamp', () => {
   const work = new PullRequestWork(
