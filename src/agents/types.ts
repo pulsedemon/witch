@@ -295,10 +295,16 @@ export interface Subagent {
   exhausted?: ExhaustedLimit;
 }
 
+/** a command an ended turn left that its runtime has yet to list. this object names the run, before and after listing. */
+export interface UnlistedCommand {
+  description: string;
+}
+
 /** a running event starts a background command or updates its familiars or exit wait. any other status ends it. */
 export interface BackgroundCommand {
   runtimeSwitch?: true;
   id: string;
+  unlisted?: UnlistedCommand;
   error?: string;
   /** Claude still owes this command's exit report, after dropping it from its list or reporting a failure without detail. */
   awaitingExit?: boolean;
@@ -432,6 +438,8 @@ export type AgentEvent =
   | { type: 'spell'; cast: Cast }
   | { type: 'subagent'; subagent: Subagent }
   | { type: 'command'; command: BackgroundCommand }
+  /** replaces the commands the session has yet to list. */
+  | { type: 'unlisted-commands'; commands: readonly UnlistedCommand[] }
   | { type: 'workflow-started' }
   /**
    * the native agent reports whether it runs, which Claude Code also does on its own between turns. `run` ends a run
@@ -638,6 +646,8 @@ export interface AgentSession {
   /** native work an explicit runtime switch must leave on its source. */
   readonly switchBlocked?: boolean;
   readonly commands?: {
+    /** a command can still write notes after its exit report times out. */
+    readonly unconfirmedExit?: boolean;
     switching?: (id: string, startedAt: number) => boolean;
     terminated?(id: string, startedAt: number): boolean;
   };

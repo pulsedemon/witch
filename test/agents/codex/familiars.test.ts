@@ -1207,17 +1207,20 @@ test('a listed brew names every familiar it launched, reports its own exit once 
   const f = await reportedFixture();
   const earlier = randomUUID();
   const startedAt = Date.now();
+  const unlisted = { description: f.item.command };
 
   const review = {
     id: 'native-thread/review-command',
     description: 'review',
     startedAt,
+    unlisted,
   };
 
   const server = {
     id: 'native-thread/unrelated',
     description: 'server',
     startedAt,
+    unlisted,
   };
 
   const later = `claude-familiar/${f.run}`;

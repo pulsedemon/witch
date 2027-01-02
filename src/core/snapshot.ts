@@ -1,5 +1,6 @@
 import type {
   BackgroundCommand,
+  UnlistedCommand,
   AccountReading,
   SessionInfo,
   Skill,
@@ -53,6 +54,8 @@ export interface Snapshot {
     firstListing?: BackgroundCommand;
     coveredUntilExit?: boolean;
   })[];
+  /** commands from ended turns the native session has yet to list. */
+  unlistedCommands: readonly UnlistedCommand[];
   /** familiar end rows whose carrying commands have time to exit. */
   exitingFamiliars?: ReadonlyMap<string, string>;
   agents: readonly { id: string; label: string; installed: boolean }[];
@@ -118,6 +121,7 @@ export function initialSnapshot(agents: Snapshot['agents']): Snapshot {
     skills: [],
     subagents: [],
     backgroundCommands: [],
+    unlistedCommands: [],
     usage: {},
     accounts: {},
     latest: {},

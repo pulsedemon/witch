@@ -32,6 +32,7 @@ import type {
   BackgroundCommand,
   FamiliarOwner,
   SessionOptions,
+  UnlistedCommand,
   UserResponse,
 } from '../types.js';
 
@@ -40,6 +41,12 @@ interface Command {
   turnId: string;
   itemId: string;
   startedAt: number;
+  unlisted: UnlistedCommand;
+  /** list reads in progress for this command since its turn ended. */
+  reads: number;
+  /** the newest list reads that succeeded and failed, so an older error can't outlast a newer list. */
+  listedRead: number;
+  failedRead: number;
   processId?: string;
   lookup?: Promise<void>;
   lookupError?: string;
@@ -89,6 +96,8 @@ export class CodexCommands {
   }
 
   private readonly entries = new Map<string, Command>();
+  private unlisted: readonly UnlistedCommand[] = [];
+  private listReads = 0;
   switching?: (id: string, startedAt: number) => boolean;
 
   /** a command that only launched familiars Witch owns leaves them running past the switch. */
@@ -182,6 +191,12 @@ export class CodexCommands {
         turnId: z.string().parse(params.turnId),
         itemId,
         startedAt: Date.now(),
+        unlisted: {
+          description: typeof item.command === 'string' ? item.command : '',
+        },
+        reads: 0,
+        listedRead: 0,
+        failedRead: 0,
         processId:
           typeof item.processId === 'string' ? item.processId : undefined,
         ended: false,
@@ -264,6 +279,28 @@ export class CodexCommands {
 
       if (!entry.familiars.length) this.entries.delete(key);
     }
+
+    this.reportUnlisted();
+  }
+
+  /** emits the ended turns' commands that a list read is looking for or failed to, when they change. */
+  private reportUnlisted(): void {
+    const commands = [...this.entries.values()].flatMap((entry) =>
+      (entry.reads || entry.failedRead > entry.listedRead) &&
+      !entry.done &&
+      !entry.command
+        ? [entry.unlisted]
+        : [],
+    );
+
+    if (
+      commands.length === this.unlisted.length &&
+      commands.every((command, index) => command === this.unlisted[index])
+    )
+      return;
+
+    this.unlisted = commands;
+    this.emit({ type: 'unlisted-commands', commands });
   }
 
   /** reports a listed command with the familiars it launched. */
@@ -410,6 +447,8 @@ export class CodexCommands {
       // keep the slots for terminal reports still in flight.
       if (!entry.familiars.length) this.entries.delete(key);
     }
+
+    this.reportUnlisted();
   }
 
   stop(): Promise<void> | undefined {
@@ -577,6 +616,12 @@ export class CodexCommands {
 
     if (!candidates.length) return;
 
+    const read = ++this.listReads;
+
+    for (const [, entry] of candidates) entry.reads++;
+
+    this.reportUnlisted();
+
     try {
       const listed = new Map<string, string>();
 
@@ -588,6 +633,7 @@ export class CodexCommands {
       }
 
       for (const [id, entry] of candidates) {
+        entry.listedRead = Math.max(entry.listedRead, read);
         const description = listed.get(id);
 
         if (
@@ -603,16 +649,25 @@ export class CodexCommands {
           description,
           status: 'running',
           startedAt: entry.startedAt,
+          unlisted: entry.unlisted,
         };
 
         this.publish(entry);
       }
     } catch (error) {
-      if (!this.stopped && !this.closing)
+      if (!this.stopped && !this.closing) {
+        for (const [, entry] of candidates)
+          entry.failedRead = Math.max(entry.failedRead, read);
+
         this.emit({
           type: 'notice',
           text: `Witch could not list Codex's background commands: ${errorMessage(error)}`,
         });
+      }
+    } finally {
+      for (const [, entry] of candidates) entry.reads--;
+
+      this.reportUnlisted();
     }
   }
 }

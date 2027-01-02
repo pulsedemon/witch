@@ -62,6 +62,9 @@ export function transferRefusal(
   if (liveBackground(state))
     return 'It has running familiars or background commands, or pending command exit reports. Finish or stop running work there and wait for pending exits, then run /task take again.';
 
+  if (state.unlistedCommands.length)
+    return 'Codex has not listed a command from an ended turn there yet. Once it is listed or finishes, run /task take again.';
+
   const runtime = state.native?.agent ?? state.conversation?.agent;
   const account = runtime ? state.accounts[runtime] : undefined;
 

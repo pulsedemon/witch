@@ -122,13 +122,15 @@ export class Coordinator {
     exhausted: (...args) => this.accountUsage.exhausted(...args),
     backgroundChanged: () => {
       if (this.runtimes.backgroundPending) this.delivery.drainAfter();
+
+      this.merges.observe();
     },
   });
   readonly notice = this.output.notice;
   private readonly noticeWhileOpen = (text: string) => {
     if (!this.closed && this.record) this.notice(text);
   };
-  readonly reviewers = new Reviewers(this.output.launchEvent, (group) =>
+  readonly reviewers = new Reviewers(this.output.sessionEvent, (group) =>
     this.jobs?.track(group),
   );
   private readonly familiarLaunches?: FamiliarLaunches;
@@ -172,7 +174,8 @@ export class Coordinator {
   });
   readonly merges = new MergeContinuation({
     ...this.pullRequestHost,
-    canRelease: () => !liveBackground(this.snapshot),
+    canRelease: () =>
+      !liveBackground(this.snapshot) && !this.snapshot.unlistedCommands.length,
     run: (merge) => this.turns.continueAfterMerge(merge),
   });
   private readonly sessionHost = {
@@ -282,7 +285,7 @@ export class Coordinator {
       const launches = new FamiliarLaunches(
         workspaceFamiliarExecutable,
         (event) => {
-          if (this.files?.closed === false) this.output.launchEvent(event);
+          if (this.files?.closed === false) this.output.sessionEvent(event);
         },
         (...args) => this.link.trackWorker(...args),
         (error) => this.notice(errorMessage(error), { warning: true }),

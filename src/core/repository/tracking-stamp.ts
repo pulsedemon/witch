@@ -1,22 +1,22 @@
 import { readFile, stat } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { dirname, resolve } from 'node:path';
 import { unlessGone } from '../../persistence/json.js';
-import { fatalLine, gitIn, unlessExit1 } from './checkout-git.js';
+import { fatalLine, gitIn, topLevel, unlessExit1 } from './checkout-git.js';
 import type { Git } from './checkout-git.js';
 import { streamCommand } from './command.js';
+import {
+  addConfigIncludes,
+  configIncludeArgs,
+  configPath,
+} from './config-paths.js';
 import { gitEnv } from './repository.js';
 
 /**
- * the config files Git reads outside the repository's own, and the repository's, with the spelling Git opens them
- * by: `git var` decides which global and system files apply but normalizes `..`, so the default global files are
- * built from `HOME` and `XDG_CONFIG_HOME` as set, and an override keeps its own spelling.
+ * use `git var` to tell which config files apply. it normalizes `..`, so take global paths from the environment.
  */
-async function configRoots(git: Git, top = git.cwd) {
+async function configRoots(git: Git, top: string) {
   const files = new Set<string>();
-
-  const absolute = (file: string) =>
-    file.startsWith('/') ? file : `${top}/${file}`;
 
   const common = await git(
     'rev-parse',
@@ -49,9 +49,10 @@ async function configRoots(git: Git, top = git.cwd) {
   const { HOME: home, XDG_CONFIG_HOME: xdg } = env;
 
   if (await unlessExit1(git('var', 'GIT_CONFIG_GLOBAL'), '')) {
-    if (env.GIT_CONFIG_GLOBAL) files.add(absolute(env.GIT_CONFIG_GLOBAL));
+    if (env.GIT_CONFIG_GLOBAL)
+      files.add(configPath(top, env.GIT_CONFIG_GLOBAL));
     else {
-      if (xdg) files.add(absolute(`${xdg}/git/config`));
+      if (xdg) files.add(configPath(top, `${xdg}/git/config`));
       else if (home !== undefined) files.add(`${home}/.config/git/config`);
 
       if (home !== undefined) files.add(`${home}/.gitconfig`);
@@ -61,13 +62,15 @@ async function configRoots(git: Git, top = git.cwd) {
   // a path with a newline is still one path, and Git normalizes the system override before opening it
   const system = await unlessExit1(git('var', 'GIT_CONFIG_SYSTEM'), '');
 
-  if (system) files.add(absolute(system));
+  if (system) files.add(configPath(top, system));
 
   return files;
 }
 
+type StampPaths = Iterable<string | Buffer>;
+
 /** a stamp of each file that changes when it is replaced, written or removed. */
-async function stampFiles(files: Iterable<string>, signal?: AbortSignal) {
+async function stampFiles(files: StampPaths, signal?: AbortSignal) {
   const stamps = [];
 
   for (const file of files) {
@@ -100,37 +103,37 @@ function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
-/** include targets can gain their first setting during the checkout read. */
 export async function configFiles(git: Git) {
-  const files = await configRoots(git);
+  // Git changes to the top level from a subdirectory but stays put outside an explicit worktree.
+  const base = (await git('rev-parse', '--show-prefix'))
+    ? await topLevel(git)
+    : git.cwd;
 
-  const includes = await unlessExit1(
-    git(
-      'config',
-      '--null',
-      '--show-origin',
-      '--type=path',
-      '--get-regexp',
-      '^include(if\\..*)?\\.path$',
-    ),
-    '',
+  const roots = await configRoots(git, base);
+
+  const read = gitIn(git.cwd, git.signal, undefined, git.env, {
+    stdoutEncoding: 'latin1',
+  });
+
+  const required = new Set<string>();
+  const optional = new Set<string>();
+  const includes = await unlessExit1(read(...configIncludeArgs), '');
+
+  addConfigIncludes(
+    required,
+    Buffer.from(base).toString('latin1'),
+    includes,
+    optional,
   );
 
-  const entries = includes.split('\0');
+  const bytes = (file: string) => Buffer.from(file, 'latin1');
 
-  for (let i = 0; i + 1 < entries.length; i += 2) {
-    const origin = entries[i]!.match(/^file:(.+)$/s)?.[1];
-    const entry = entries[i + 1]!;
-    const target = entry.slice(entry.indexOf('\n') + 1);
+  const files = {
+    required: [...roots, ...Array.from(required, bytes)],
+    optional: Array.from(optional, bytes),
+  };
 
-    if (origin && target) {
-      const source = resolve(git.cwd, origin);
-      files.add(source);
-      files.add(resolve(dirname(source), target));
-    }
-  }
-
-  return () => stampFiles(files);
+  return () => stampTracking(files, git.signal);
 }
 
 /** the NUL-separated fields of a Git config listing, streamed since it can exceed the command buffer. */
@@ -223,9 +226,6 @@ async function trackingFiles(git: Git, top: string) {
     }
   }
 
-  const absolute = (path: string) =>
-    path.startsWith('/') ? path : `${top}/${path}`;
-
   const origins = configFields(git, [
     'config',
     '--show-origin',
@@ -238,7 +238,7 @@ async function trackingFiles(git: Git, top: string) {
 
   for await (const field of origins)
     if (index++ % 2 === 0 && field.startsWith('file:'))
-      required.add(absolute(field.slice('file:'.length)));
+      required.add(configPath(top, field.slice('file:'.length)));
 
   const optional = new Set<string>();
 
@@ -274,7 +274,9 @@ async function trackingFiles(git: Git, top: string) {
     if (target && /^include(if\..*)?\.path$/s.test(key))
       includes.push({
         conditional: key.startsWith('includeif.'),
-        source: origin.startsWith('file:') ? absolute(origin.slice(5)) : '',
+        source: origin.startsWith('file:')
+          ? configPath(top, origin.slice(5))
+          : '',
         target,
       });
   }
@@ -310,10 +312,7 @@ async function trackingFiles(git: Git, top: string) {
     // a relative target is only meaningful beside a file source
     if (!target.startsWith('/') && !source) continue;
 
-    const file = target.startsWith('/')
-      ? target
-      : `${source.slice(0, source.lastIndexOf('/'))}/${target}`;
-
+    const file = configPath(dirname(source), target);
     (conditional ? optional : required).add(file);
   }
 
@@ -324,7 +323,7 @@ async function trackingFiles(git: Git, top: string) {
 
 /** one stamp over the files, an unreadable optional one by its error code. */
 async function stampTracking(
-  { required, optional }: Awaited<ReturnType<typeof trackingFiles>>,
+  { required, optional }: { required: StampPaths; optional: StampPaths },
   signal?: AbortSignal,
 ) {
   const stamps = [await stampFiles(required, signal)];

@@ -64,6 +64,7 @@ interface Command {
   exitWait?: { timer: NodeJS.Timeout; failed: boolean };
   /** a list can precede the start it omits, so a never-listed command stays running until this deadline. */
   unlisted?: NodeJS.Timeout;
+  exitUnconfirmed?: boolean;
   status: TaskStatus;
   startedAt: number;
   familiars: FamiliarSlot[];
@@ -439,6 +440,9 @@ export class ClaudeCommands {
     /** a deadline ended it with no exit report from Claude. */
     timedOut = false,
   ): void {
+    // a late exit clears the memory veto even though the brew already ended on screen.
+    entry.exitUnconfirmed = timedOut;
+
     if (entry.status !== 'running') {
       if (status === 'failed')
         for (const familiar of admitted(entry.familiars))
@@ -584,6 +588,13 @@ export class ClaudeCommands {
       },
       () => this.publish(entry),
     );
+  }
+
+  get unconfirmedExit(): boolean {
+    for (const entry of this.entries.values())
+      if (entry.exitUnconfirmed) return true;
+
+    return false;
   }
 
   /** an exit wait still guards the checkout but must not suppress a native run's completion. */

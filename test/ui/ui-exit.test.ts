@@ -220,6 +220,55 @@ test('/restart lists running brews and familiars on a page, and accepts a repeat
   }
 });
 
+test('/restart warns for a command Codex has yet to list, and counts it once listed', async () => {
+  const unlisted = { description: 'unlisted job' };
+
+  const { ui, coordinator, state } = restarting({
+    unlistedCommands: [unlisted],
+  });
+
+  const listed = (run: typeof unlisted) =>
+    coordinator.publish({
+      unlistedCommands: [],
+      backgroundCommands: [
+        { ...brew, id: 'u', description: 'listed job', unlisted: run },
+      ],
+    });
+
+  try {
+    await composerReady(ui);
+    await openCommand(ui, '/restart', warning);
+
+    assert.match(
+      ui.text(),
+      /^ {3}unconfirmed background command unlisted job/m,
+    );
+
+    assert.equal(state.restarts, 0);
+    // a replacement under the same id is a run the page never showed
+    listed({ ...unlisted });
+    ui.stdin.write('\u001b');
+    await composerReady(ui);
+    await openCommand(ui, '/restart', warning);
+    assert.equal(state.restarts, 0);
+
+    coordinator.publish({
+      unlistedCommands: [unlisted],
+      backgroundCommands: [],
+    });
+
+    ui.stdin.write('\u001b');
+    await composerReady(ui);
+    await openCommand(ui, '/restart', warning);
+    assert.equal(state.restarts, 0);
+    listed(unlisted);
+    await repeatRestart(ui);
+    await until('the restart', () => state.restarts === 1);
+  } finally {
+    ui.unmount();
+  }
+});
+
 test("a repeated /restart warns again for a brew replaced under its id and for a familiar's new run", async () => {
   const { ui, coordinator, state } = restarting();
 

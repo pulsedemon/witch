@@ -164,10 +164,10 @@ test('fallback keeps a completed worker visible while its report still awaits se
 
   const report = 'Report awaiting exit verification.';
   const connect = host.connect;
-  output.launchEvent({ type: 'subagent', subagent: worker });
+  output.sessionEvent({ type: 'subagent', subagent: worker });
 
   host.connect = () => {
-    output.launchEvent({
+    output.sessionEvent({
       type: 'subagent',
       subagent: { ...worker, status: 'completed', report },
     });

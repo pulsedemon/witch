@@ -80,7 +80,32 @@ async function merging(
   const turns = () =>
     s.x.a.inputs.filter(({ prompt }) => prompt.startsWith(prefix));
 
-  return { ...s, reads, claim, deliver, turns };
+  /** releases what a release prompt lists, once it names `claimId` and exactly `expected`. */
+  const releaseListed = async (
+    prompt: string,
+    claimId: string,
+    expected: string[],
+  ) => {
+    const [, instruction] = prompt.split(
+      `selectively release these exact references from claim ${claimId}: `,
+    );
+
+    assert.ok(instruction);
+    const [serialized] = instruction.split('. Preserve all other references.');
+    assert.ok(serialized);
+    const references: unknown = JSON.parse(serialized);
+    assert.deepEqual(references, expected);
+
+    const outcome = await callControl(await s.x.binding(), {
+      kind: 'release-references',
+      claim: claimId,
+      references: expected,
+    });
+
+    assert.equal(outcome.kind, 'references-released');
+  };
+
+  return { ...s, reads, claim, deliver, turns, releaseListed };
 }
 
 const backstop = [
@@ -169,86 +194,83 @@ test('a merge leaving only the issues it closes starts no turn and is read once,
   assert.equal(s.reads.length, 1);
 });
 
-test('a sole opened PR waits for its brew and gets one release turn after merge', async (t) => {
-  const s = await merging(t, []);
-  const url = s.pullRequest().url;
+for (const held of ['brew', 'unlisted command', 'exited session command'])
+  test(`a sole opened PR waits for its ${held} and gets one release turn after merge`, async (t) => {
+    const s = await merging(t, []);
+    const url = s.pullRequest().url;
 
-  const opened = await callControl(await s.x.binding(), {
-    kind: 'claim',
-    openedPr: true,
-    input: { reference: url, summary: 'opened PR' },
-  });
-
-  if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
-
-  const emit = s.x.a.sessions.at(-1)!.options.onEvent;
-
-  emit({
-    type: 'command',
-    command: {
-      id: 'brew',
-      description: 'verify PR',
-      status: 'running',
-      startedAt: 0,
-    },
-  });
-
-  s.x.a.onSend = async (prompt) => {
-    if (!prompt.startsWith(prefix)) return;
-
-    assert.match(
-      prompt,
-      /Beyond those steps, this turn only releases finished work/,
-    );
-
-    assert.doesNotMatch(prompt, /This turn only releases/);
-
-    for (const clause of backstop) assert.match(prompt, clause);
-
-    assert.ok(
-      prompt.search(/--json title,body,mergeCommit,mergedAt/) <
-        prompt.search(/Beyond those steps/),
-    );
-
-    assert.doesNotMatch(
-      prompt,
-      /mergeStateStatus|BLOCKED|UNKNOWN|CLEAN|put this checkout on its branch/,
-    );
-
-    const outcome = await callControl(await s.x.binding(), {
-      kind: 'release-references',
-      claim: opened.claim.id,
-      references: [url],
+    const opened = await callControl(await s.x.binding(), {
+      kind: 'claim',
+      openedPr: true,
+      input: { reference: url, summary: 'opened PR' },
     });
 
-    assert.equal(outcome.kind, 'references-released');
-  };
+    if (opened.kind !== 'claimed') assert.fail(JSON.stringify(opened));
 
-  await s.deliver();
-  assert.equal(s.turns().length, 0);
-  assert.equal((await s.x.query()).ownClaim?.id, opened.claim.id);
+    const emit = s.x.a.sessions.at(-1)!.options.onEvent;
 
-  emit({
-    type: 'command',
-    command: {
-      id: 'brew',
-      description: 'verify PR',
-      status: 'completed',
-      startedAt: 0,
-    },
+    const brew = (status: 'running' | 'completed') =>
+      emit({
+        type: 'command',
+        command: {
+          id: 'brew',
+          description: 'verify PR',
+          status,
+          startedAt: 0,
+        },
+      });
+
+    const unlisted = (...commands: { description: string }[]) =>
+      emit({ type: 'unlisted-commands', commands });
+
+    if (held === 'brew') brew('running');
+    else unlisted({ description: 'verify PR' });
+
+    s.x.a.onSend = async (prompt) => {
+      if (!prompt.startsWith(prefix)) return;
+
+      assert.match(
+        prompt,
+        /Beyond those steps, this turn only releases finished work/,
+      );
+
+      assert.doesNotMatch(prompt, /This turn only releases/);
+
+      for (const clause of backstop) assert.match(prompt, clause);
+
+      assert.ok(
+        prompt.search(/--json title,body,mergeCommit,mergedAt/) <
+          prompt.search(/Beyond those steps/),
+      );
+
+      assert.doesNotMatch(
+        prompt,
+        /mergeStateStatus|BLOCKED|UNKNOWN|CLEAN|put this checkout on its branch/,
+      );
+
+      await s.releaseListed(prompt, opened.claim.id, [url]);
+    };
+
+    await s.deliver();
+    await s.quiet();
+    assert.equal(s.turns().length, 0);
+    assert.equal((await s.x.query()).ownClaim?.id, opened.claim.id);
+
+    if (held === 'brew') brew('completed');
+    else if (held === 'unlisted command') unlisted();
+    else {
+      await s.x.a.sessions.at(-1)!.session.close();
+      emit({ type: 'closed' });
+    }
+
+    await until('the release turn', () => s.turns().length > 0);
+    await s.quiet();
+    assert.equal(s.turns().length, 1);
+    assert.equal((await s.x.query()).ownClaim, undefined);
+    // an exited session releases over a new connection
+    assert.equal(s.x.a.sessions.length, held.startsWith('exited') ? 2 : 1);
+    assert.deepEqual(s.reads, []);
   });
-
-  s.c.merges.observe();
-
-  await until(
-    'the sole opened PR claim was released',
-    async () => !(await s.x.query()).ownClaim,
-  );
-
-  await s.idle();
-  assert.equal(s.turns().length, 1);
-  assert.deepEqual(s.reads, []);
-});
 
 test('a side PR closed outside the watcher releases only its exclusive references after clear', async (t) => {
   const s = await merging(t, [closed]);
@@ -309,24 +331,7 @@ test('a side PR closed outside the watcher releases only its exclusive reference
 
     assert.match(prompt, /This turn only releases finished work/);
     assert.doesNotMatch(prompt, /mergeCommit|Close the issue/);
-
-    const [, instruction] = prompt.split(
-      `selectively release these exact references from claim ${opened.claim.id}: `,
-    );
-
-    assert.ok(instruction);
-    const [serialized] = instruction.split('. Preserve all other references.');
-    assert.ok(serialized);
-    const references: unknown = JSON.parse(serialized);
-    assert.deepEqual(references, [url, dedicated]);
-
-    const outcome = await callControl(await s.x.binding(), {
-      kind: 'release-references',
-      claim: opened.claim.id,
-      references,
-    });
-
-    assert.equal(outcome.kind, 'references-released');
+    await s.releaseListed(prompt, opened.claim.id, [url, dedicated]);
   };
 
   s.c.merges.setStatus(async (read) => {
@@ -481,7 +486,7 @@ test("separate work claimed beside a suggestion releases none of the suggestion'
   assert.equal((await s.x.query()).ownClaim, undefined);
 });
 
-test('a merge of an unclaimed pull request, or one on another GitHub host, starts no turn', async (t) => {
+test('a merge of an unclaimed pull request starts no turn', async (t) => {
   const s = await merging(t, []);
 
   const released = await callControl(await s.x.binding(), {
@@ -492,9 +497,17 @@ test('a merge of an unclaimed pull request, or one on another GitHub host, start
   assert.equal(released.kind, 'released');
   await s.x.claim(other, 'other work');
   await s.deliver();
-  await s.deliver('https://github.example/o/r/pull/7');
   await s.c.send('work');
   await s.idle();
+  assert.equal(s.turns().length, 0);
+  assert.deepEqual(s.reads, []);
+});
+
+test('a merge on another GitHub host starts no turn for the claimed pull request of the same number', async (t) => {
+  const s = await merging(t, [other]);
+  await s.deliver('https://github.example/o/r/pull/7');
+  await s.c.send('work');
+  await s.quiet();
   assert.equal(s.turns().length, 0);
   assert.deepEqual(s.reads, []);
 });
