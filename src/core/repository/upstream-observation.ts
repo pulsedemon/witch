@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 import { constants, lstatSync } from 'node:fs';
-import { mkdir, rmdir, stat, type FileHandle } from 'node:fs/promises';
+import {
+  mkdir,
+  realpath,
+  rmdir,
+  stat,
+  type FileHandle,
+} from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { errorMessage } from '../../errors.js';
@@ -103,29 +109,47 @@ const lockRefs = (marker: string, shared: boolean) =>
     { shared },
   );
 
-// the watch can lose the common directory between two tips. until it can
-// identify the clone, hold the fallback for this pr without writing a marker.
+async function directoryId(path: string) {
+  const { dev, ino } = await stat(path, { bigint: true });
+
+  return `${dev}:${ino}`;
+}
+
 const verifying = new Set<TrackingSample>();
 
-function awaitingVerification(marker: string) {
+async function awaitingVerification(marker: string) {
+  const common = dirname(marker);
+
   const matches = (identity: string) =>
-    observationPath(dirname(marker), keyFor(identity)) === marker;
+    observationPath(common, keyFor(identity)) === marker;
+
+  let directory: string | undefined;
 
   for (const sample of verifying) {
-    for (const { admitted, tentative } of sample.carried)
-      if ([...admitted, ...tentative.keys()].some(matches)) return true;
+    const pending = sample.carried.some(({ admitted, tentative }) =>
+      [...admitted, ...tentative.keys()].some(matches),
+    );
 
     // cleanup could already have its registration when the lookup succeeds.
-    if (sample.common === dirname(marker))
-      for (const identity of sample.admitted)
-        if (identity !== sample.recorded && matches(identity)) return true;
+    const unrecorded = [...sample.admitted].some(
+      (identity) => identity !== sample.recorded && matches(identity),
+    );
+
+    if (!pending && !unrecorded) continue;
+
+    // only an unresolved lookup needs to hold the pr across clones.
+    if (!sample.directory) return true;
+
+    directory ??= await directoryId(common);
+
+    if (sample.directory === directory) return true;
   }
 
   return false;
 }
 
 export async function unrecordedObservation(marker: string) {
-  if (awaitingVerification(marker)) return true;
+  if (await awaitingVerification(marker)) return true;
 
   const refs = await lockRefs(marker, false);
 
@@ -140,7 +164,7 @@ export async function observationsBusy(markers: string[]) {
   if (!markers.length) return false;
 
   for (const marker of markers) {
-    if (awaitingVerification(marker)) return true;
+    if (await awaitingVerification(marker)) return true;
 
     const lock = await lockUpstreamObservation(marker);
 
@@ -163,6 +187,12 @@ interface Unclassified {
   upstream: string;
   before?: Publication;
   invalidated: boolean;
+}
+
+interface Checkout {
+  cwd: string;
+  common: string;
+  directory: string;
 }
 
 interface Sightings {
@@ -293,26 +323,80 @@ export class UpstreamObservations {
     if (sample?.carried.length && !this.closed) verifying.add(sample);
   }
 
-  private async confirm(current: TrackingSample, prior: Sightings) {
-    prior.directory ??= current.directory;
+  private async locate(
+    resolveCheckout: boolean,
+  ): Promise<Checkout | undefined> {
+    try {
+      const cwd = resolveCheckout ? await realpath(this.cwd) : this.cwd;
 
-    if (prior.directory !== current.directory) return;
+      const { stdout } = await this.run(
+        'git',
+        ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+        { cwd, timeout: 1000 },
+      );
 
-    for (const identity of prior.admitted) current.admitted.add(identity);
+      const common = stdout.replace(/\n$/, '');
 
-    if (!prior.tentative.size) return;
+      if (isAbsolute(common))
+        return { cwd, common, directory: await directoryId(common) };
+    } catch {
+      // retry on the next status read, even after an unset.
+    }
+  }
 
-    // a restore at the new tip says nothing about tracking at the old one.
-    const env = await statusEnv(this.run, this.cwd);
-    const git = gitIn(this.cwd, AbortSignal.timeout(1000), undefined, env);
+  private async confirm(current: TrackingSample, checkout: Checkout) {
+    const { cwd, directory } = checkout;
 
-    const restored = await restoredUpstreamAt(
-      git,
-      current.branch,
-      prior.commit,
-    );
+    current.carried = current.carried.filter((prior) => {
+      prior.directory ??= directory;
 
-    admitIndependent(current, prior.tentative, restored);
+      return prior.directory === directory;
+    });
+
+    const pending = current.carried.filter((prior) => prior.tentative.size);
+    const proofs = new Map<Sightings, RestoredUpstream>();
+
+    if (pending.length) {
+      const worktree = await directoryId(cwd).catch(() => undefined);
+
+      if (!worktree) return false;
+
+      for (const prior of pending) {
+        try {
+          // a restore at the new tip says nothing about tracking at the old one.
+          const env = await statusEnv(this.run, cwd);
+          const git = gitIn(cwd, AbortSignal.timeout(1000), undefined, env);
+
+          proofs.set(
+            prior,
+            await restoredUpstreamAt(git, current.branch, prior.commit),
+          );
+        } catch {
+          // retry the original tip's proof on the next status read.
+        }
+      }
+
+      const after = await this.locate(false);
+
+      if (
+        after?.directory !== directory ||
+        (await directoryId(this.cwd).catch(() => undefined)) !== worktree
+      )
+        return false;
+    }
+
+    for (const prior of current.carried) {
+      for (const identity of prior.admitted) current.admitted.add(identity);
+
+      prior.admitted.clear();
+      const proof = proofs.get(prior);
+
+      if (proof) admitIndependent(current, prior.tentative, proof);
+    }
+
+    current.carried = pending.filter((prior) => !proofs.has(prior));
+
+    return true;
   }
 
   async sample(
@@ -336,18 +420,17 @@ export class UpstreamObservations {
 
     const sample = this.tracking?.branch === branch ? this.tracking : undefined;
 
-    const current: TrackingSample =
-      sample?.commit === commit
-        ? sample
-        : {
-            branch,
-            commit,
-            firstRead,
-            source: 'unset',
-            carried: [],
-            tentative: new Map(),
-            admitted: new Set(),
-          };
+    const fresh = (): TrackingSample => ({
+      branch,
+      commit,
+      firstRead,
+      source: 'unset',
+      carried: [],
+      tentative: new Map(),
+      admitted: new Set(),
+    });
+
+    let current = sample?.commit === commit ? sample : fresh();
 
     // cleanup can restore tracking before the first status at the new tip.
     if (
@@ -362,6 +445,24 @@ export class UpstreamObservations {
 
       if (admitted.size || tentative.size)
         current.carried.push({ commit, directory, admitted, tentative });
+    }
+
+    let checkout: Checkout | undefined;
+
+    if (current.carried.length) {
+      this.track(current);
+      checkout = await this.locate(true);
+
+      // a retry can find another clone at the same branch and commit.
+      if (
+        checkout &&
+        current.directory &&
+        checkout.directory !== current.directory
+      ) {
+        current = fresh();
+        this.last = undefined;
+        this.invalidated.clear();
+      }
     }
 
     let refresh = false;
@@ -437,41 +538,20 @@ export class UpstreamObservations {
     this.track(current);
 
     if (!current.common || current.carried.length) {
-      try {
-        const { stdout } = await this.run(
-          'git',
-          ['rev-parse', '--path-format=absolute', '--git-common-dir'],
-          { cwd: this.cwd, timeout: 1000 },
-        );
+      if (!current.carried.length) checkout ??= await this.locate(false);
 
-        const common = stdout.replace(/\n$/, '');
+      const hadCommon = !!current.common;
+      current.common = undefined;
 
-        if (!isAbsolute(common)) return refresh;
+      if (!checkout) return refresh;
 
-        const { dev, ino } = await stat(common, { bigint: true });
-        current.directory = `${dev}:${ino}`;
-        refresh ||= !current.common;
-        current.common = common;
-      } catch {
-        // the sample stays pending through an unset while the common directory is unavailable.
-        return refresh;
-      }
-    }
+      current.directory = checkout.directory;
+      const carried = current.carried.length;
 
-    if (current.carried.length) {
-      const remaining = [];
+      if (carried && !(await this.confirm(current, checkout))) return refresh;
 
-      for (const prior of current.carried) {
-        try {
-          await this.confirm(current, prior);
-          refresh = true;
-        } catch {
-          // retry the original tip's proof on the next status read.
-          remaining.push(prior);
-        }
-      }
-
-      current.carried = remaining;
+      current.common = checkout.common;
+      refresh ||= !hadCommon || current.carried.length < carried;
     }
 
     return refresh;
