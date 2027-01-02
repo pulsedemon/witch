@@ -446,7 +446,7 @@ done
       root,
       ['fetch'],
       `
-if (args.includes('fetch') && args.at(-1) === ${JSON.stringify(phase === 'retained refresh' ? 'origin' : 'fetch')} && !existsSync(${JSON.stringify(once)})) {
+if (args.includes('fetch') && args.includes('--no-all') === ${phase !== 'retained refresh'} && !args.includes('--prune') && !existsSync(${JSON.stringify(once)})) {
   writeFileSync(${JSON.stringify(once)}, '');
   process.stderr.write(${JSON.stringify(diagnostic)});
   process.exit(1);
