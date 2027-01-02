@@ -1,9 +1,16 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'vitest';
-import type { Repository } from '../../../src/core/repository/repository.js';
+import { gitIn } from '../../../src/core/repository/checkout-git.js';
+import {
+  RepositoryWatch,
+  type Repository,
+} from '../../../src/core/repository/repository.js';
+import { configFiles } from '../../../src/core/repository/tracking-stamp.js';
+import { quote } from '../../../src/shell.js';
 import { git } from '../../fixtures/git.js';
+import { withGh } from '../../fixtures/merged.js';
 import {
   harness,
   none,
@@ -12,7 +19,6 @@ import {
   unavailable,
 } from '../../fixtures/repository-follow.js';
 import { scratch } from '../../fixtures/scratch.js';
-import { until } from '../../fixtures/within.js';
 
 /** whether any snapshot published `#9`, the answer read while the config named another repository. */
 const showedOtherRepository = (published: Repository[]) =>
@@ -21,7 +27,71 @@ const showedOtherRepository = (published: Repository[]) =>
       pullRequest?.number === 9 || followed?.some(({ number }) => number === 9),
   );
 
-const rewrites = ['origin', 'an empty include'] as const;
+test.runIf(process.platform === 'linux')(
+  'the watch and cleanup detect changes through a non-UTF-8 directory before ..',
+  async () => {
+    const root = await scratch('witch-project-config-');
+    const checkout = join(root, 'répo');
+    await git(root, 'init', '-b', 'feat/x', checkout);
+    await git(checkout, 'commit', '--allow-empty', '-m', 'start');
+    const directory = 'raw-\xff';
+
+    await mkdir(
+      Buffer.concat([
+        Buffer.from(join(checkout, '.git/')),
+        Buffer.from(directory, 'latin1'),
+      ]),
+    );
+
+    const included = join(checkout, '.git/included.cfg');
+    await writeFile(included, '');
+
+    await appendFile(
+      join(checkout, '.git/config'),
+      Buffer.from(
+        `[include]\n path = ${directory}/../included.cfg\n`,
+        'latin1',
+      ),
+    );
+
+    const stamp = await configFiles(gitIn(checkout));
+    const before = await stamp();
+
+    const script = `set -e
+if test -s .git/included.cfg; then
+  echo ${quote(pr('OPEN'))}
+else
+  git config --file .git/included.cfg branch.feat/x.remote replacement
+  echo ${quote(pr('OPEN', { number: 9 }))}
+fi`;
+
+    await withGh(root, script, async () => {
+      const watch = new RepositoryWatch(checkout, undefined, async () => 'a');
+      const published: Repository[] = [];
+
+      watch.subscribe(() => {
+        if (watch.snapshot) published.push(watch.snapshot);
+      });
+
+      try {
+        await watch.readPullRequest();
+        assert.ok(!showedOtherRepository(published));
+        assert.equal(watch.snapshot?.pullRequest?.number, 7);
+      } finally {
+        watch.close();
+      }
+    });
+
+    assert.equal(
+      await git(checkout, 'config', 'branch.feat/x.remote'),
+      'replacement',
+    );
+
+    assert.notEqual(await stamp(), before);
+  },
+);
+
+const rewrites = ['origin', 'an empty symlinked include'] as const;
 
 /**
  * a linked worktree whose origin is `o/a`, including an empty config file, and how to point it at `o/b` and back the way
@@ -31,12 +101,14 @@ async function checkout(rewrite: (typeof rewrites)[number]) {
   const root = await scratch('witch-project-config-');
   const main = join(root, 'main');
   const worktree = join(root, 'worktree');
-  const included = join(root, 'included.cfg');
+  const included = join(root, 'actual/included.cfg');
+  await mkdir(join(root, 'actual/nested'), { recursive: true });
+  await symlink('actual/nested', join(root, 'link'));
   await writeFile(included, '');
   await git(root, 'init', '-q', main);
   await git(main, 'commit', '-q', '--allow-empty', '-m', 'start');
   await git(main, 'remote', 'add', 'origin', 'https://github.com/o/a.git');
-  await git(main, 'config', 'include.path', included);
+  await git(main, 'config', 'include.path', `${root}/link/../included.cfg`);
   await git(main, 'worktree', 'add', '-q', '-b', 'feat/x', worktree);
 
   const flip = async () => {
@@ -81,7 +153,8 @@ for (const rewrite of rewrites)
     test(`a branch's read that gets ${answer} while ${rewrite} names another repository and changes back is discarded and read again: checkout leaves ${leave}`, async (t) => {
       const { worktree, flip } = await checkout(rewrite);
       let flipping = false;
-      let held: PromiseWithResolvers<void> | undefined;
+      const started = Promise.withResolvers<void>();
+      const held = Promise.withResolvers<void>();
 
       const { watch, state, published, step, wait, followed } = harness(
         t.onTestFinished,
@@ -94,25 +167,22 @@ for (const rewrite of rewrites)
           if (!flipping) return pr('OPEN');
 
           flipping = false;
+          started.resolve();
 
-          if (leave === 'during the read') held = Promise.withResolvers();
+          return flip().then(async () => {
+            if (leave === 'during the read') await held.promise;
 
-          return flip()
-            .then(() => held?.promise)
-            .then(() => {
-              if (answer === 'no pull request') throw none(branch);
+            if (answer === 'no pull request') throw none(branch);
 
-              return pr('OPEN', { number: 9 });
-            });
+            return pr('OPEN', { number: 9 });
+          });
         },
         { project: async () => 'a', config: worktree },
       );
 
-      await until(
-        'the first read',
-        () => watch.snapshot?.pullRequest?.number === 7,
-      );
-
+      await watch['refreshing'];
+      await watch['fetching'];
+      assert.equal(watch.snapshot?.pullRequest?.number, 7);
       assert.equal(watch.snapshot?.pullRequestProject, 'a');
       const before = published.length;
       const first = watch.pullRequestReadAt;
@@ -121,31 +191,21 @@ for (const rewrite of rewrites)
       await step();
 
       if (leave === 'during the read') {
-        await until('the read to reach gh', () => held !== undefined);
+        await started.promise;
         state.branch = 'main';
         await step();
-        held!.resolve();
+        held.resolve();
+      }
 
-        await until(
-          'the discarded read',
-          () => watch.pullRequestReadAt !== first,
-        );
-      } else {
-        await until(
-          'the discarded read',
-          () => watch.pullRequestReadAt !== first,
-        );
+      await watch['fetching'];
+      assert.notEqual(watch.pullRequestReadAt, first);
 
+      if (leave === 'after the read') {
         assert.equal(published.at(-1)?.pullRequest, undefined);
         const discarded = watch.pullRequestReadAt;
-        // asked again on the next tick, while the branch is still checked out
         await step();
-
-        await until(
-          'the read again',
-          () => watch.pullRequestReadAt !== discarded,
-        );
-
+        await watch['fetching'];
+        assert.notEqual(watch.pullRequestReadAt, discarded);
         assert.equal(watch.snapshot?.pullRequest?.number, 7);
         assert.equal(watch.snapshot?.pullRequestProject, 'a');
         state.branch = 'main';
@@ -153,6 +213,8 @@ for (const rewrite of rewrites)
       }
 
       await wait(90_000);
+      await watch['following'];
+      await watch['fetching'];
       assert.deepEqual(followed(), ['#7 OPEN']);
       assert.ok(!showedOtherRepository(published));
 
@@ -195,7 +257,7 @@ for (const rewrite of rewrites)
       /** what was followed when the next round read the name again. */
       let followedThen: string[] | undefined = ['unread'];
 
-      const { step, wait, named, followed } = harness(
+      const { watch, wait, named, followed } = harness(
         t.onTestFinished,
         (selector, branch) => {
           if (selector === 'https://x.test/7') return pr('OPEN');
@@ -227,22 +289,17 @@ for (const rewrite of rewrites)
         },
       );
 
-      await until('the first read by name', () => named().length === 1);
+      await watch['refreshing'];
+      await watch['following'];
+      assert.deepEqual(named(), ['feat/x']);
       await wait(90_000);
-
-      await until('the name read again', async () => {
-        await step();
-
-        return named().length === 2;
-      });
-
+      await watch['following'];
+      await watch['fetching'];
+      assert.deepEqual(named(), ['feat/x', 'feat/x']);
       assert.equal(followedThen, undefined);
 
       if (answer === 'a pull request')
-        await until(
-          'the pull request followed',
-          () => followed()?.[0] === '#7 OPEN',
-        );
+        assert.deepEqual(followed(), ['#7 OPEN']);
     });
 
 test("a config stamp whose Git commands fail discards nothing and rereads the branch's pull request only once the interval passes", async (t) => {

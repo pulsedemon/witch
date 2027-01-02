@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process';
 import { realpathSync, watch, type FSWatcher } from 'node:fs';
 import { stat, type FileHandle } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { join } from 'node:path';
 import type { Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { errorMessage, failureText } from '../../errors.js';
 import { within } from '../../paths.js';
+import { addConfigIncludes, configIncludeArgs } from './config-paths.js';
 import {
   checksExpected,
   parsePullRequest,
@@ -18,6 +19,9 @@ import {
 import { UpstreamObservations } from './upstream-observation.js';
 
 const execute = promisify(execFile);
+
+const runProcess: Run = (command, args, { stdoutEncoding, ...options }) =>
+  execute(command, args, { ...options, encoding: stdoutEncoding ?? 'utf8' });
 
 export interface Repository {
   /** `HEAD` when detached. */
@@ -405,7 +409,7 @@ export class RepositoryWatch {
 
   constructor(
     private readonly cwd: string,
-    private readonly run: Run = execute,
+    private readonly run: Run = runProcess,
     private readonly project?: () => Promise<string>,
     options: { interval?: number } = {},
   ) {
@@ -998,8 +1002,14 @@ export class RepositoryWatch {
     const env = configEnv();
 
     const git = async (args: string[]) =>
-      (await this.run('git', args, { cwd: this.cwd, timeout: 10_000, env }))
-        .stdout;
+      (
+        await this.run('git', args, {
+          cwd: this.cwd,
+          timeout: 10_000,
+          env,
+          stdoutEncoding: 'latin1',
+        })
+      ).stdout;
 
     try {
       const [[top, gitDir, common], includes, ...implicit] = await Promise.all([
@@ -1010,15 +1020,7 @@ export class RepositoryWatch {
           '--path-format=absolute',
           '--git-common-dir',
         ]).then((stdout) => stdout.split('\n')),
-        git([
-          'config',
-          '--show-origin',
-          '-z',
-          '--type=path',
-          '--get-regexp',
-          '^include(if\\..*)?\\.path$',
-        ]).catch((error: unknown) => {
-          // no includes
+        git([...configIncludeArgs]).catch((error: unknown) => {
           if ((error as { code?: unknown }).code === 1) return '';
 
           throw error;
@@ -1037,20 +1039,13 @@ export class RepositoryWatch {
         join(gitDir, 'HEAD'),
       ]);
 
-      const entries = includes.split('\0');
-
-      // an origin, then a key and its value on two lines. Git names the repository's own file from the top level
-      for (let index = 0; index + 1 < entries.length; index += 2) {
-        const origin = /^file:(.+)$/s.exec(entries[index]!)?.[1];
-        const target = entries[index + 1]!.split('\n')[1];
-
-        if (origin && target)
-          files.add(resolve(dirname(resolve(top, origin)), target));
-      }
+      addConfigIncludes(files, top, includes);
 
       const stamps = await Promise.all(
         [...files].map(async (file) => {
-          const found = await stat(file, { bigint: true }).catch(() => {});
+          const found = await stat(Buffer.from(file, 'latin1'), {
+            bigint: true,
+          }).catch(() => {});
 
           return found?.isFile()
             ? `${file}:${found.ino}:${found.size}:${found.mtimeNs}:${found.ctimeNs}`
