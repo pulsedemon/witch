@@ -1,17 +1,21 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import { createElement } from 'react';
 import { test, vi, type TestContext } from 'vitest';
 import { ClaudeCommands } from '../../../src/agents/claude/commands.js';
 import { ClaudeProjection } from '../../../src/agents/claude/projection.js';
 import { familiarMarker } from '../../../src/agents/familiar-report.js';
+import { App } from '../../../src/ui/App.js';
+import { TurnGate } from '../../fixtures/agent.js';
 import { unitFixture, when } from '../../fixtures/coordinator.js';
 import {
   admit,
   launch,
   runnerFor,
 } from '../../fixtures/coordinator-familiar.js';
-import { settle } from '../../fixtures/ui.js';
+import { approval, DOWN, ENTER, settle } from '../../fixtures/ui.js';
+import { advance, change, mount, write } from '../../fixtures/ui-act.js';
 import { within } from '../../fixtures/within.js';
 
 const selection = { agent: 'b', id: 'b-model' } as const;
@@ -133,6 +137,67 @@ test('a second admission preserves the first carrier wake if its receipt fails',
   complete(f);
   complete(second);
 });
+
+test.for(['Ctrl+C', 'Cancel turn'] as const)(
+  "%s before redraw answers the released familiar's approval and leaves the destination turn running",
+  async (key, t) => {
+    const f = await sourceTurn(t);
+    const { coordinator, slot, b } = f;
+    const receive = registration(f);
+    receive();
+    const run = slot.familiar!;
+    const id = slot.run;
+    run.report({ kind: 'familiar-request', run: id, request: approval });
+
+    // the status interval would otherwise redraw App between the switch and the key
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+
+    const ui = await mount(createElement(App, { coordinator, onExit() {} }));
+
+    t.onTestFinished(async () => {
+      await change(ui.unmount);
+      vi.useRealTimers();
+    });
+
+    await advance(500);
+
+    if (key === 'Cancel turn') {
+      await write(ui, DOWN + DOWN);
+      assert.match(ui.text(), /› Cancel turn/);
+    }
+
+    await coordinator.selectModel(selection);
+    await f.sending;
+    assert.equal(coordinator.snapshot.conversation?.agent, selection.agent);
+    b.gate = new TurnGate();
+    const next = coordinator.send('Continue');
+
+    try {
+      await within(
+        Promise.race([
+          b.gate.entered,
+          next.then(() => assert.fail('the send ended without dispatch')),
+        ]),
+        'the destination turn',
+      );
+
+      assert.match(ui.text(), /CTRL\+C STOP TURN/);
+      await write(ui, key === 'Ctrl+C' ? '\u0003' : ENTER);
+    } finally {
+      b.gate.open();
+      await next;
+    }
+
+    assert.equal((await b.gate.result).status, 'completed');
+
+    assert.deepEqual(
+      run.report({ kind: 'familiar-request-poll', run: id, id: approval.id }),
+      { kind: 'familiar-response', response: { decision: 'cancel' } },
+    );
+  },
+);
 
 async function claudeTurn(t: TestContext, overlap = false) {
   const f = await sourceTurn(t);

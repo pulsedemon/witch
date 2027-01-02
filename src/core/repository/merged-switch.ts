@@ -40,6 +40,50 @@ export const resumable = ({
   !!moved ||
   deleted?.length === 0;
 
+/** a completed build can still owe its notice after a queued turn edits or switches the checkout. */
+export const reportingBuild = (progress?: MergeCleanup) =>
+  progress?.install?.built ? progress.result : undefined;
+
+/** the steps an interrupted cleanup's progress doesn't record as done, in the order cleanup runs them. */
+export function unconfirmedSteps(
+  { branch, base }: PullRequest,
+  progress: MergeCleanup,
+  install?: string,
+): string[] {
+  const steps: string[] = [];
+
+  // a finished cleanup did all of its own steps, and one off the merged branch never moves or prunes
+  if (!progress.result) {
+    if (!progress.left && !progress.moved)
+      steps.push(
+        progress.detached
+          ? `detaching at ${progress.detached}`
+          : `switching to ${base}`,
+      );
+
+    if (
+      !progress.deleted ||
+      progress.unset === undefined ||
+      !progress.plans?.done
+    )
+      steps.push(`deleting ${branch} with its config and plans`);
+
+    if (progress.left ? progress.left === 'base' : !progress.pull?.done)
+      steps.push(`fast-forwarding ${base}`);
+
+    if (!progress.left) steps.push('pruning merged branches');
+  }
+
+  // without install progress, cleanup stopped before checking whether the rebuild applies
+  if (progress.install) {
+    if (!progress.install.built && !progress.install.recorded)
+      steps.push("updating and rebuilding Witch's checkout");
+  } else if (install)
+    steps.push("whether Witch's checkout needs updating and rebuilding");
+
+  return steps;
+}
+
 /** a completed retry can leave the ref in place and retain an earlier publication. */
 const checkpoint = (update?: CheckoutProgress) =>
   update?.done ? update.head : update?.published;

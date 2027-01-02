@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { promises as files } from 'node:fs';
-import { removalWindow } from '../../../src/persistence/control-window.js';
 import { join } from 'node:path';
 import { test, vi, type TestContext } from 'vitest';
 import {
@@ -14,13 +13,14 @@ import {
   callControl,
   ControlTimeoutError,
 } from '../../../src/persistence/control.js';
+import { removalWindow } from '../../../src/persistence/control-window.js';
+import { runs } from '../../../src/persistence/process.js';
+import { TurnGate } from '../../fixtures/agent.js';
 import { orderedCleanup } from '../../fixtures/cleanup.js';
 import {
   serveControlRequests,
   unitCoordinationFixture,
 } from '../../fixtures/coordination.js';
-import { runs } from '../../../src/persistence/process.js';
-import { TurnGate } from '../../fixtures/agent.js';
 import { fixture, unitFixture, when } from '../../fixtures/coordinator.js';
 import {
   admit,
@@ -28,7 +28,7 @@ import {
   runnerFor,
 } from '../../fixtures/coordinator-familiar.js';
 import { settle } from '../../fixtures/ui.js';
-import { eventually, within } from '../../fixtures/within.js';
+import { within } from '../../fixtures/within.js';
 
 const report = 'Keep the foreign key.';
 
@@ -77,6 +77,21 @@ function register(f: Awaited<ReturnType<typeof launch>>) {
 
 async function delegated(t: TestContext) {
   return register(await delegating(t));
+}
+
+/** the runner exits while `operation` is held. a failed exit still releases and joins it, and is the failure reported. */
+async function exitsDuring(
+  operation: Promise<void>,
+  exited: Promise<unknown>,
+  release: () => void,
+) {
+  const results = await Promise.allSettled([
+    within(exited, 'runner exit').finally(release),
+    operation,
+  ]);
+
+  for (const result of results)
+    if (result.status === 'rejected') throw result.reason;
 }
 
 test('a self-started run completes before an idle choice takes the familiar', async (t) => {
@@ -557,9 +572,11 @@ test("an owned familiar's managed approval sent again as replayed keeps its deci
   const f = await delegated(t);
   const { coordinator, run, a } = f;
   const id = run.subagent.run!;
+  const instance = randomUUID();
 
   const request = {
-    id: 'managed',
+    id: instance,
+    instance,
     kind: 'approval' as const,
     title: 'deploy production',
     detail: '{}',
@@ -570,6 +587,8 @@ test("an owned familiar's managed approval sent again as replayed keeps its deci
   run.report({ kind: 'familiar-request', run: id, request });
   await when(coordinator, () => coordinator.snapshot.requests.length === 1);
   assert.equal(coordinator.snapshot.requests[0]!.replayed, undefined);
+  const displayed = `familiar/${id}/${instance}`;
+  assert.equal(coordinator.snapshot.requests[0]!.instance, displayed);
 
   run.report({
     kind: 'familiar-request',
@@ -584,6 +603,8 @@ test("an owned familiar's managed approval sent again as replayed keeps its deci
 
   const [shown, ...rest] = coordinator.snapshot.requests;
   assert.deepEqual(rest, []);
+  assert.equal(shown!.instance, displayed);
+  assert.equal(shown!.title, request.title);
   assert.equal(shown!.commandTitle, true);
   assert.deepEqual(shown!.decisions, ['decline', 'cancel']);
   await coordinator.respond(shown!.id, { decision: 'cancel' });
@@ -594,7 +615,7 @@ test("an owned familiar's managed approval sent again as replayed keeps its deci
   );
 
   assert.deepEqual(
-    run.report({ kind: 'familiar-request-poll', run: id, id: 'managed' }),
+    run.report({ kind: 'familiar-request-poll', run: id, id: instance }),
     { kind: 'familiar-response', response: { decision: 'cancel' } },
   );
 });
@@ -637,15 +658,13 @@ test.for(['clear', 'newConversation'] as const)(
     await f.sending;
     assert.equal(f.switched(), true);
     await coordinator[leave]();
-
-    await eventually(
-      t.signal,
-      'runner exit',
-      async () => !(await runs(f.identity)),
-    );
-
+    await within(f.exited, 'runner exit');
     assert.equal(f.run.subagent.status, 'stopped');
-    assert.equal(f.reported(), false);
+
+    assert.deepEqual(
+      f.b.inputs.flatMap(({ familiarReports }) => familiarReports ?? []),
+      [],
+    );
   },
 );
 
@@ -724,16 +743,7 @@ test('closing the conversation stops a familiar without waiting for its session 
     return close(...stop);
   };
 
-  const cleared = coordinator.clear();
-
-  await eventually(
-    t.signal,
-    'runner exit',
-    async () => !(await runs(f.identity)),
-  );
-
-  closing.resolve();
-  await cleared;
+  await exitsDuring(coordinator.clear(), f.exited, closing.resolve);
   assert.equal(f.run.subagent.status, 'stopped');
 });
 
@@ -749,17 +759,9 @@ test('shutdown stops a familiar while the interrupt of its source turn is still 
     return interrupt(...stop);
   };
 
-  const closing = coordinator.close();
-
-  await eventually(
-    t.signal,
-    'runner exit',
-    async () => !(await runs(f.identity)),
-  );
-
-  held.resolve();
-  await closing;
-  await f.sending.catch(() => {});
+  const sent = f.sending.catch(() => {});
+  await exitsDuring(coordinator.close(), f.exited, held.resolve);
+  await sent;
   assert.equal(f.run.subagent.status, 'stopped');
 });
 
